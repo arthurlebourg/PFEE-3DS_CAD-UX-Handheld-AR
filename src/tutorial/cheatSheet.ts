@@ -119,8 +119,8 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         },
         {
             glyph: 'ui-tap',
-            title: 'Real scale',
-            description: 'When the model\'s real size is known, a second line (1:1) gives the length at that scale, e.g. the actual cockpit.',
+            title: 'Physical and Model',
+            description: 'Physical is the length in your room. When the model\'s real size is known, Model gives it in the model\'s own frame, e.g. the actual cockpit.',
         },
         {
             glyph: 'ui-tap',

@@ -42,8 +42,9 @@ export type ModelLength = (from: THREE.Vector3, to: THREE.Vector3) => number | n
  * in the room while the scene is zoomed, turned or moved under it, and its
  * length is the apparent one. While aiming, a live segment runs from the first
  * end to the aimed point. The length is a DOM pill kept over the segment's
- * middle, so it stays crisp and upright whatever the distance; when a model's
- * real size is known, a second line gives the length at that scale (1:1).
+ * middle, so it stays crisp and upright whatever the distance. Each line
+ * names its frame: Physical (the room), and Model (the model's own frame, at
+ * its real size) when that size is known.
  */
 export class Ruler {
     private readonly group = new THREE.Group();
@@ -53,9 +54,9 @@ export class Ruler {
     private readonly line: THREE.Mesh;
     private readonly lineMaterial: THREE.MeshBasicMaterial;
     private readonly label = document.createElement('div');
-    private readonly roomText = document.createElement('div');
-    private readonly modelRow = document.createElement('div');
+    private readonly roomText = document.createElement('span');
     private readonly modelText = document.createElement('span');
+    private readonly modelRow: HTMLDivElement;
 
     private points: RulerPoints = { start: null, end: null };
     private aim: THREE.Vector3 | null = null;
@@ -79,11 +80,8 @@ export class Ruler {
 
         this.label.className = 'ar-ruler-label';
         this.label.style.display = 'none';
-        this.roomText.className = 'ar-ruler-room';
-        this.modelRow.className = 'ar-ruler-model';
-        this.modelRow.innerHTML = '<span class="ar-ruler-scale">1:1</span>';
-        this.modelRow.appendChild(this.modelText);
-        this.label.append(this.roomText, this.modelRow);
+        this.modelRow = Ruler.labelRow('ar-ruler-model', 'Model', this.modelText);
+        this.label.append(Ruler.labelRow('ar-ruler-physical', 'Physical', this.roomText), this.modelRow);
         this.injectStyles();
     }
 
@@ -177,17 +175,29 @@ export class Ruler {
             return;
         }
 
-        this.label.style.display = 'block';
+        this.label.style.display = 'grid';
         this.label.style.left = `${String(((ndc.x + 1) / 2) * window.innerWidth)}px`;
         this.label.style.top = `${String(((1 - ndc.y) / 2) * window.innerHeight)}px`;
         this.label.classList.toggle('live', live);
         if (this.roomText.textContent !== roomText) {
             this.roomText.textContent = roomText;
         }
-        this.modelRow.style.display = modelText === null ? 'none' : 'flex';
+        this.modelRow.style.display = modelText === null ? 'none' : 'contents';
         if (modelText !== null && this.modelText.textContent !== modelText) {
             this.modelText.textContent = modelText;
         }
+    }
+
+    /** One line of the label: the frame's tag, then the value (two cells of the label's grid). */
+    private static labelRow(className: string, frame: string, value: HTMLSpanElement): HTMLDivElement {
+        const row = document.createElement('div');
+        row.className = `ar-ruler-row ${className}`;
+        const tag = document.createElement('span');
+        tag.className = 'ar-ruler-frame';
+        tag.textContent = frame;
+        value.className = 'ar-ruler-value';
+        row.append(tag, value);
+        return row;
     }
 
     private addMesh(geometry: THREE.BufferGeometry, material: THREE.Material): THREE.Mesh {
@@ -218,6 +228,11 @@ export class Ruler {
             .ar-ruler-label {
                 position: absolute;
                 transform: translate(-50%, calc(-100% - 8px));
+                /* Tags in one column, values in the next, so the two lengths line up. */
+                grid-template-columns: auto auto;
+                column-gap: 6px;
+                row-gap: 3px;
+                align-items: center;
                 padding: 4px 10px;
                 border-radius: 12px;
                 background: #fff;
@@ -232,24 +247,21 @@ export class Ruler {
                 z-index: 900;
             }
             .ar-ruler-label.live { background: rgba(255, 255, 255, 0.85); }
-            .ar-ruler-room { text-align: center; }
-            /* The model's own scale, under the room length: smaller, in the model-target blue. */
-            .ar-ruler-model {
-                align-items: center;
-                justify-content: center;
-                gap: 5px;
-                margin-top: 2px;
-                color: #1a73e8;
-                font-size: 12px;
-            }
-            .ar-ruler-scale {
-                padding: 0 4px;
+            .ar-ruler-row { display: contents; }
+            .ar-ruler-frame {
+                justify-self: end;
+                padding: 1px 5px;
                 border-radius: 4px;
-                background: #1a73e8;
-                color: #fff;
+                background: #e4e4e4;
+                color: #555;
                 font-size: 9px;
-                line-height: 14px;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
             }
+            .ar-ruler-value { justify-self: start; }
+            /* The model's frame, in the blue of a crosshair on a model. */
+            .ar-ruler-model .ar-ruler-frame { background: #1a73e8; color: #fff; }
+            .ar-ruler-model .ar-ruler-value { color: #1a73e8; }
         `;
         document.head.appendChild(style);
     }
