@@ -17,6 +17,8 @@ import { SelectionMode } from './modes/selectionMode.js';
 import { MeasureMode } from './modes/measureMode.js';
 import { ViewController } from './scene/viewController.js';
 import { MeasureTool } from './scene/measureTool.js';
+import type { ModelHit } from './scene/measureTool.js';
+import { metresPerUnit, modelMetresPerUnit } from './scene/modelSizes.js';
 import { ExplodeController, MAX_EXPLODE_FACTOR } from './scene/explodeController.js';
 import { HiddenParts } from './scene/hiddenParts.js';
 import { SpatialMappingOverlay } from './ui/spatialMappingOverlay.js';
@@ -227,6 +229,7 @@ function init(): void {
     measureTool = new MeasureTool(xrRig, {
         probeModel: () => modelPointAtCenter(),
         sceneToReal: (point) => sceneToReal(point),
+        fallbackModel: () => latestModelOfKnownSize(),
         onAction: (action) => {
             historyManager.push(action);
         },
@@ -474,8 +477,15 @@ function loadModel(modelName: string): void {
     const loader = new GLTFLoader();
     loader.load(url, (gltf) => {
         loadedModel = gltf.scene;
-        groundModel(loadedModel);
+        const localBox = groundModel(loadedModel);
         buildAssemblyTree(loadedModel, gltf.parser.associations);
+
+        // A known real size lets the ruler also read lengths at the model's
+        // own scale; placed copies inherit it through userData.
+        const realScale = metresPerUnit(modelName, localBox.getSize(new THREE.Vector3()));
+        if (realScale !== null) {
+            loadedModel.userData.metresPerUnit = realScale;
+        }
 
         const box = new THREE.Box3().setFromObject(loadedModel);
         const size = new THREE.Vector3();
@@ -542,10 +552,11 @@ function loadModel(modelName: string): void {
  * exports are usually centred on theirs, which sank half the model into the
  * floor. Only the root's direct children move: no geometry is touched, and no
  * extra node is added (it would show up as a level in the granularity slider).
+ * Returns the box measured before the move: same size, in the model's units.
  */
-function groundModel(root: THREE.Object3D): void {
+function groundModel(root: THREE.Object3D): THREE.Box3 {
     const box = localBoundingBox(root);
-    if (box.isEmpty()) return;
+    if (box.isEmpty()) return box;
 
     const center = box.getCenter(new THREE.Vector3());
     const offset = new THREE.Vector3(-center.x, -box.min.y, -center.z);
@@ -553,6 +564,7 @@ function groundModel(root: THREE.Object3D): void {
         child.position.add(offset);
     }
     root.updateMatrixWorld(true);
+    return box;
 }
 
 /**
@@ -963,12 +975,13 @@ function isShown(object: THREE.Object3D): boolean {
 }
 
 /**
- * Scene point on the visible model piece under the screen centre, if any.
- * In session, GPU picking names the front-most piece cheaply and the ray only
- * has to find the exact point on it. Dev mode has no XR camera to pick with,
- * and a desktop can afford raycasting every model.
+ * The visible model piece under the screen centre, if any: the scene point
+ * and the placed model it belongs to. In session, GPU picking names the
+ * front-most piece cheaply and the ray only has to find the exact point on
+ * it. Dev mode has no XR camera to pick with, and a desktop can afford
+ * raycasting every model.
  */
-function modelPointAtCenter(): THREE.Vector3 | null {
+function modelPointAtCenter(): ModelHit | null {
     const presenting = renderer.xr.isPresenting;
     let targets: THREE.Object3D[];
     if (presenting) {
@@ -981,7 +994,12 @@ function modelPointAtCenter(): THREE.Vector3 | null {
 
     raycaster.setFromCamera(SCREEN_CENTER, viewCamera());
     const hit = raycaster.intersectObjects(targets, !presenting).find((h) => isShown(h.object));
-    return hit ? hit.point.clone() : null;
+    return hit ? { point: hit.point.clone(), model: findRootPlacedModel(hit.object) } : null;
+}
+
+/** The latest model whose real size is known, which a ruler on no model is read against. */
+function latestModelOfKnownSize(): THREE.Object3D | null {
+    return [...allModels()].reverse().find((model) => modelMetresPerUnit(model) !== null) ?? null;
 }
 
 /** Real-world surface point under the screen centre in dev mode (the grid). */
@@ -1150,14 +1168,14 @@ function resetScene(): void {
     const previousModelPoses = snapshotModelPoses();
     const previousFactors = new Map(allModels().map((model) => [model, explodeController.getFactor(model)]));
     const previouslyHidden = [...hiddenParts.meshes];
-    const previousRuler = measureTool.getPoints();
+    const previousRuler = measureTool.getState();
 
     doResetScene();
 
     historyManager.push({
         description: 'Reset scene',
         undo: () => {
-            measureTool.setPoints(previousRuler);
+            measureTool.setState(previousRuler);
             restoreModelPoses(previousModelPoses);
             sceneRotator.setTransform(previousSceneTransform, xrRig);
             view.setPerceivedScale(1 / previousRigScale);

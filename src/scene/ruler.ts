@@ -22,10 +22,18 @@ const LABEL_NDC_LIMIT = 1.5;
 
 const UP = new THREE.Vector3(0, 1, 0);
 
-/** Length as written on the label: always centimetres, one decimal. */
+/** Length in the room, as written on the label: always centimetres, one decimal. */
 export function formatLength(metres: number): string {
     return `${(metres * 100).toFixed(1)} cm`;
 }
+
+/** Length at a model's real scale: metres from 1 m up (a cockpit, a wing), else centimetres. */
+export function formatModelLength(metres: number): string {
+    return metres >= 1 ? `${metres.toFixed(2)} m` : formatLength(metres);
+}
+
+/** Reads the segment in a model's frame, in metres at its real size; null when unknown. */
+export type ModelLength = (from: THREE.Vector3, to: THREE.Vector3) => number | null;
 
 /**
  * Ruler: one measurement, drawn in the real world.
@@ -34,7 +42,8 @@ export function formatLength(metres: number): string {
  * in the room while the scene is zoomed, turned or moved under it, and its
  * length is the apparent one. While aiming, a live segment runs from the first
  * end to the aimed point. The length is a DOM pill kept over the segment's
- * middle, so it stays crisp and upright whatever the distance.
+ * middle, so it stays crisp and upright whatever the distance; when a model's
+ * real size is known, a second line gives the length at that scale (1:1).
  */
 export class Ruler {
     private readonly group = new THREE.Group();
@@ -44,6 +53,9 @@ export class Ruler {
     private readonly line: THREE.Mesh;
     private readonly lineMaterial: THREE.MeshBasicMaterial;
     private readonly label = document.createElement('div');
+    private readonly roomText = document.createElement('div');
+    private readonly modelRow = document.createElement('div');
+    private readonly modelText = document.createElement('span');
 
     private points: RulerPoints = { start: null, end: null };
     private aim: THREE.Vector3 | null = null;
@@ -67,6 +79,11 @@ export class Ruler {
 
         this.label.className = 'ar-ruler-label';
         this.label.style.display = 'none';
+        this.roomText.className = 'ar-ruler-room';
+        this.modelRow.className = 'ar-ruler-model';
+        this.modelRow.innerHTML = '<span class="ar-ruler-scale">1:1</span>';
+        this.modelRow.appendChild(this.modelText);
+        this.label.append(this.roomText, this.modelRow);
         this.injectStyles();
     }
 
@@ -98,7 +115,7 @@ export class Ruler {
     }
 
     /** Per frame: lays out the meshes and moves the label over the segment. */
-    public update(camera: THREE.Camera): void {
+    public update(camera: THREE.Camera, modelLength: ModelLength): void {
         if (!this.visible) return;
         this.group.visible = true;
 
@@ -127,7 +144,14 @@ export class Ruler {
             this.label.style.display = 'none';
             return;
         }
-        this.placeLabel(start.clone().add(to).multiplyScalar(0.5), camera, formatLength(length), end === null);
+        const atScale = modelLength(start, to);
+        this.placeLabel(
+            start.clone().add(to).multiplyScalar(0.5),
+            camera,
+            formatLength(length),
+            atScale === null ? null : formatModelLength(atScale),
+            end === null,
+        );
     }
 
     private placeDot(dot: THREE.Mesh, at: THREE.Vector3 | null, radius: number, eye: THREE.Vector3): void {
@@ -137,7 +161,13 @@ export class Ruler {
         dot.scale.setScalar(radius * eye.distanceTo(at));
     }
 
-    private placeLabel(midpoint: THREE.Vector3, camera: THREE.Camera, text: string, live: boolean): void {
+    private placeLabel(
+        midpoint: THREE.Vector3,
+        camera: THREE.Camera,
+        roomText: string,
+        modelText: string | null,
+        live: boolean,
+    ): void {
         const world = this.group.localToWorld(midpoint);
 
         const inFront = world.clone().applyMatrix4(camera.matrixWorldInverse).z < 0;
@@ -151,8 +181,12 @@ export class Ruler {
         this.label.style.left = `${String(((ndc.x + 1) / 2) * window.innerWidth)}px`;
         this.label.style.top = `${String(((1 - ndc.y) / 2) * window.innerHeight)}px`;
         this.label.classList.toggle('live', live);
-        if (this.label.textContent !== text) {
-            this.label.textContent = text;
+        if (this.roomText.textContent !== roomText) {
+            this.roomText.textContent = roomText;
+        }
+        this.modelRow.style.display = modelText === null ? 'none' : 'flex';
+        if (modelText !== null && this.modelText.textContent !== modelText) {
+            this.modelText.textContent = modelText;
         }
     }
 
@@ -198,6 +232,24 @@ export class Ruler {
                 z-index: 900;
             }
             .ar-ruler-label.live { background: rgba(255, 255, 255, 0.85); }
+            .ar-ruler-room { text-align: center; }
+            /* The model's own scale, under the room length: smaller, in the model-target blue. */
+            .ar-ruler-model {
+                align-items: center;
+                justify-content: center;
+                gap: 5px;
+                margin-top: 2px;
+                color: #1a73e8;
+                font-size: 12px;
+            }
+            .ar-ruler-scale {
+                padding: 0 4px;
+                border-radius: 4px;
+                background: #1a73e8;
+                color: #fff;
+                font-size: 9px;
+                line-height: 14px;
+            }
         `;
         document.head.appendChild(style);
     }

@@ -119,6 +119,11 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         },
         {
             glyph: 'ui-tap',
+            title: 'Real scale',
+            description: 'When the model\'s real size is known, a second line (1:1) gives the length at that scale, e.g. the actual cockpit.',
+        },
+        {
+            glyph: 'ui-tap',
             title: 'New ruler',
             description: 'Tap + again to start a new ruler; it replaces the previous one.',
         },
