@@ -17,6 +17,7 @@ import { SelectionMode } from './modes/selectionMode.js';
 import { MeasureMode } from './modes/measureMode.js';
 import { ViewController } from './scene/viewController.js';
 import { MeasureTool } from './scene/measureTool.js';
+import { FeatureSnapper } from './scene/featureSnapper.js';
 import type { ModelHit } from './scene/measureTool.js';
 import { metresPerUnit, modelMetresPerUnit } from './scene/modelSizes.js';
 import { ExplodeController, MAX_EXPLODE_FACTOR } from './scene/explodeController.js';
@@ -382,6 +383,7 @@ function init(): void {
     measureMode = new MeasureMode({
         view,
         onEnter: () => {
+            featureSnapper.prepare(modelMeshes());
             measureTool.setActive(true);
             measureOverlay.setVisible(true);
         },
@@ -965,6 +967,7 @@ let movePlane: THREE.Plane | null = null;
 const SCREEN_CENTER = new THREE.Vector2(0, 0);
 /** Dev mode has no hit-test: its grid at y = 0 stands in for the real surface. */
 const DEV_FLOOR = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const featureSnapper = new FeatureSnapper();
 
 /** False if the object or one of its ancestors is hidden (e.g. a hidden piece). */
 function isShown(object: THREE.Object3D): boolean {
@@ -986,15 +989,28 @@ function modelPointAtCenter(): ModelHit | null {
     let targets: THREE.Object3D[];
     if (presenting) {
         const mesh = pickHelper.pickAt(0, 0, renderer, scene, perf);
-        if (!mesh) return null;
-        targets = [mesh];
+        targets = mesh ? [mesh] : [];
     } else {
         targets = allModels();
     }
 
     raycaster.setFromCamera(SCREEN_CENTER, viewCamera());
     const hit = raycaster.intersectObjects(targets, !presenting).find((h) => isShown(h.object));
+    // The models' outline near the crosshair pulls the aim onto it, even past the nose tip.
+    const snap = featureSnapper.snap(modelMeshes(), raycaster.ray, viewCamera(), hit?.distance);
+    if (snap) return { point: snap.point, model: findRootPlacedModel(snap.mesh) };
     return hit ? { point: hit.point.clone(), model: findRootPlacedModel(hit.object) } : null;
+}
+
+/** The visible meshes of every model, for snapping. */
+function modelMeshes(): THREE.Mesh[] {
+    const meshes: THREE.Mesh[] = [];
+    for (const model of allModels()) {
+        model.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh && isShown(child)) meshes.push(child as THREE.Mesh);
+        });
+    }
+    return meshes;
 }
 
 /** The latest model whose real size is known, which a ruler on no model is read against. */
@@ -1371,7 +1387,7 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     measureTool.setSurface(measureSurface);
     measureTool.update(viewCamera());
     if (measuring) {
-        measureOverlay.update(measureTool.target, measureTool.nextEnd);
+        measureOverlay.update(measureTool.target, measureTool.nextEnd, measureTool.aimOnScreen(viewCamera()));
         uiManager.setMeasureCanAdd(measureTool.target !== null);
     }
 

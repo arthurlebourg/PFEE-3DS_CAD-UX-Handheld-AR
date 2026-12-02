@@ -13,7 +13,6 @@ export interface RulerPoints {
  */
 const LINE_RADIUS = 0.002;
 const END_RADIUS = 0.006;
-const AIM_RADIUS = 0.004;
 const LIVE_OPACITY = 0.6;
 /** Drawn last and over everything: a length must stay readable across the part it spans. */
 const RENDER_ORDER = 10;
@@ -50,7 +49,6 @@ export class Ruler {
     private readonly group = new THREE.Group();
     private readonly startEnd: THREE.Mesh;
     private readonly endEnd: THREE.Mesh;
-    private readonly aimDot: THREE.Mesh;
     private readonly line: THREE.Mesh;
     private readonly lineMaterial: THREE.MeshBasicMaterial;
     private readonly label = document.createElement('div');
@@ -68,7 +66,6 @@ export class Ruler {
         const endMaterial = Ruler.overlayMaterial(1);
         this.startEnd = this.addMesh(dotGeometry, endMaterial);
         this.endEnd = this.addMesh(dotGeometry, endMaterial);
-        this.aimDot = this.addMesh(dotGeometry, Ruler.overlayMaterial(LIVE_OPACITY));
 
         // Base at the origin, along +Y: scaled to the segment length.
         const lineGeometry = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true);
@@ -126,7 +123,6 @@ export class Ruler {
 
         this.placeDot(this.startEnd, start, END_RADIUS, eye);
         this.placeDot(this.endEnd, end, END_RADIUS, eye);
-        this.placeDot(this.aimDot, this.aim, AIM_RADIUS, eye);
 
         const length = start && to ? start.distanceTo(to) : 0;
         this.line.visible = length > 1e-6;

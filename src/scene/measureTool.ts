@@ -106,6 +106,15 @@ export class MeasureTool {
         return end ? 'new' : 'second';
     }
 
+    /** Where the next end would land on screen, in CSS pixels; null when not aiming. */
+    public aimOnScreen(camera: THREE.Camera): { x: number; y: number } | null {
+        const aim = this.aimPoint();
+        if (!aim) return null;
+        this.rig.updateWorldMatrix(true, false);
+        const ndc = this.rig.localToWorld(aim).project(camera);
+        return { x: ((ndc.x + 1) / 2) * window.innerWidth, y: ((1 - ndc.y) / 2) * window.innerHeight };
+    }
+
     /** Per frame: refreshes the aim and lays out the ruler. */
     public update(camera: THREE.Camera): void {
         if (this.active && performance.now() - this.lastProbe >= MODEL_PROBE_INTERVAL_MS) {
