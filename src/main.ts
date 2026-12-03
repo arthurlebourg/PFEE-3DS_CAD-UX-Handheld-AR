@@ -31,6 +31,8 @@ import { SelectionPulse } from './ui/selectionPulse.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
 import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
+import { Minimap } from './scene/minimap.js';
+import { SceneFocus } from './scene/sceneFocus.js';
 
 const modules = import.meta.glob('../assets/*.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 const modelUrls: Record<string, string> = {};
@@ -90,6 +92,7 @@ let scaleIndicator: ScaleIndicator;
 let selectionPulse: SelectionPulse;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
+let minimap: Minimap;
 /** Previous animation-loop timestamp, to advance the fades. */
 let lastFrameTime: number | null = null;
 
@@ -207,8 +210,14 @@ function init(): void {
             },
             onMeasureDone: () => modeManager.setMode('scene'),
             onExit: () => void renderer.xr.getSession()?.end(),
-            onUndo: () => historyManager.undo(),
-            onRedo: () => historyManager.redo(),
+            onUndo: () => {
+                minimap.cancelTransition();
+                historyManager.undo();
+            },
+            onRedo: () => {
+                minimap.cancelTransition();
+                historyManager.redo();
+            },
             onPerfToggle: (showPerf) => perf.setVisible(showPerf),
             onHelp: () => tutorial.toggleCheatSheet(),
         },
@@ -279,6 +288,7 @@ function init(): void {
             scaleIndicator.release();
         },
         beginSceneRotation: () => {
+            minimap.cancelTransition();
             gestureYaw = 0;
             gestureTilt = 0;
             sceneRotator.beginGesture(xrRig, placedModels, camera);
@@ -443,6 +453,31 @@ function init(): void {
     });
     tutorial.attach(document.body);
 
+    minimap = new Minimap({
+        models: () => allModels(),
+        selectedMeshes: () => pickHelper.selectedMeshes,
+        selectMesh: (mesh, replace, point) => {
+            selectFromMinimap(mesh, replace, point);
+        },
+        focus: new SceneFocus({
+            camera,
+            rig: xrRig,
+            viewCamera: () => viewCamera(),
+            getSceneTransform: () => sceneRotator.getTransform(),
+            setSceneTransform: (transform) => {
+                sceneRotator.setTransform(transform, xrRig);
+            },
+            getPerceivedScale: () => view.getPerceivedScale(),
+            setPerceivedScale: (scale) => {
+                view.setPerceivedScale(scale);
+            },
+            onAction: (action) => {
+                historyManager.push(action);
+            },
+        }),
+    });
+    minimap.attach(renderer, scene, camera, document.body);
+
     if (isDevMode) {
         devTick = setupDevMode(scene, camera, renderer, uiManager, spatialMappingOverlay);
     } else {
@@ -462,6 +497,7 @@ function init(): void {
             spatialMappingOverlay.start();
             placementOverlay.setVisible(true);
             measureTool.setVisible(true);
+            minimap.setSessionActive(true);
         });
         renderer.xr.addEventListener('sessionend', () => {
             button.style.visibility = '';
@@ -473,6 +509,7 @@ function init(): void {
             explodeGauge.hide();
             scaleIndicator.hide();
             measureTool.setVisible(false);
+            minimap.setSessionActive(false);
             clearSelection();
             modeManager.setMode('scene');
         });
@@ -881,6 +918,19 @@ function clearSelection(): void {
 }
 
 /**
+ * Selects a piece picked or found on the minimap as a tap on it would, except
+ * that a selected piece stays selected; `replace` drops the previous
+ * selection first. In Measure the minimap only frames: a selection would end it.
+ */
+function selectFromMinimap(mesh: THREE.Mesh, replace: boolean, point: { x: number; y: number } | null): void {
+    if (modeManager.currentName === 'measure') return;
+    if (replace) clearSelection();
+    if (pickHelper.selectedMeshes.includes(mesh)) return;
+    lastTapPoint = point;
+    togglePiece(mesh);
+}
+
+/**
  * Inverts the piece selection: selects unselected visible meshes, deselects
  * selected ones.
  */
@@ -1195,6 +1245,7 @@ function allModels(): THREE.Object3D[] {
  * the view unrotated at 100%.
  */
 function doResetScene(): void {
+    minimap.cancelTransition();
     clearSelection();
     hiddenParts.showAll();
     for (const model of allModels()) {
@@ -1434,4 +1485,5 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     } else {
         renderer.render(scene, camera);
     }
+    minimap.render();
 }

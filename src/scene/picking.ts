@@ -8,7 +8,7 @@ import type { AssemblyStep } from './assemblyTree.js';
 type MaterialBackup = { mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] };
 
 /** Layer the pick camera renders in isolation, so only pickable meshes hit the id buffer. */
-const PICK_LAYER = 1;
+export const PICK_LAYER = 1;
 
 /**
  * Opacity of a model's other pieces while the granularity slider is up, from
