@@ -26,6 +26,7 @@ import { TutorialManager } from './tutorial/tutorialManager.js';
 import { PlacementOverlay } from './ui/placementOverlay.js';
 import { HierarchySlider } from './ui/hierarchySlider.js';
 import { ExplodeGauge } from './ui/explodeGauge.js';
+import { ScaleIndicator } from './ui/scaleIndicator.js';
 import { SelectionPulse } from './ui/selectionPulse.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
@@ -85,6 +86,7 @@ let modeManager: ModeManager;
 let tutorial: TutorialManager;
 let placementOverlay: PlacementOverlay;
 let explodeGauge: ExplodeGauge;
+let scaleIndicator: ScaleIndicator;
 let selectionPulse: SelectionPulse;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
@@ -221,6 +223,8 @@ function init(): void {
 
     explodeGauge = new ExplodeGauge(HOLD_DELAY_MS);
     explodeGauge.attach(document.body);
+    scaleIndicator = new ScaleIndicator();
+    scaleIndicator.attach(document.body);
     selectionPulse = new SelectionPulse();
     selectionPulse.attach(document.body);
     trashZone = new TrashZone();
@@ -264,6 +268,15 @@ function init(): void {
         onRigScale: (scale) => {
             updateRigScale(scale);
             tutorialEvents.emit({ kind: 'scale-changed', perceived: 1 / scale });
+        },
+        onZoom: (perceived, snapped) => {
+            scaleIndicator.show(perceived, snapped);
+        },
+        onSnap: () => {
+            navigator.vibrate?.(10);
+        },
+        onZoomEnd: () => {
+            scaleIndicator.release();
         },
         beginSceneRotation: () => {
             gestureYaw = 0;
@@ -458,6 +471,7 @@ function init(): void {
             spatialMappingOverlay.hide();
             placementOverlay.setVisible(false);
             explodeGauge.hide();
+            scaleIndicator.hide();
             measureTool.setVisible(false);
             clearSelection();
             modeManager.setMode('scene');
