@@ -174,7 +174,7 @@ export class GestureRecognizer {
             // Only states that give the hold a meaning get the countdown, and
             // its feedback under the finger.
             const mode = this.modeManager.current;
-            if (mode.onHoldStart) {
+            if (mode.onHoldStart && (mode.acceptsHold?.() ?? true)) {
                 mode.onHoldPending?.(this.startX, this.startY);
                 this.holdTimer = window.setTimeout(() => {
                     this.holdTimer = null;

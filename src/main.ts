@@ -322,8 +322,31 @@ function init(): void {
         return pickHelper.pickXR(inputSource, renderer, scene, perf);
     };
 
+    // Hold-and-slide explode, shared by Scene and Selection; each state
+    // decides which models the hold explodes.
+    const explodeDeps = {
+        showHoldPending: (x: number, y: number) => {
+            explodeGauge.showPending(x, y);
+        },
+        hideHoldFeedback: () => {
+            explodeGauge.hide();
+        },
+        updateExplode: (dy: number) => {
+            updateExplode(dy);
+        },
+        endExplode: () => {
+            explodeController.endGesture();
+            explodeGauge.hide();
+        },
+    };
+
     sceneMode = new SceneMode({
         view,
+        ...explodeDeps,
+        beginExplode: (x, y) => {
+            const model = movableModelAt(x, y);
+            beginExplode(model ? [model] : allModels(), x, y);
+        },
         placeModel: () => {
             if (!spatialMappingOverlay.isComplete) {
                 return false;
@@ -365,21 +388,9 @@ function init(): void {
         hidePiece: (mesh) => {
             hidePiece(mesh);
         },
-        showHoldPending: (x, y) => {
-            explodeGauge.showPending(x, y);
-        },
-        hideHoldFeedback: () => {
-            explodeGauge.hide();
-        },
+        ...explodeDeps,
         beginExplode: (x, y) => {
-            beginExplode(x, y);
-        },
-        updateExplode: (dy) => {
-            updateExplode(dy);
-        },
-        endExplode: () => {
-            explodeController.endGesture();
-            explodeGauge.hide();
+            beginExplode(selectionModels(), x, y);
         },
     });
 
@@ -881,7 +892,7 @@ function hidePiece(mesh: THREE.Mesh): void {
 }
 
 // -----------------------------------------------------------------------------
-// Exploded view: hold, then slide up / down
+// Exploded view: hold, then slide up / down (Scene and Selection)
 // -----------------------------------------------------------------------------
 
 /** Share of the screen height a slide covers from assembled to fully exploded. */
@@ -899,8 +910,8 @@ function selectionModels(): THREE.Object3D[] {
     return [...models];
 }
 
-function beginExplode(x: number, y: number): void {
-    explodeModels = selectionModels();
+function beginExplode(models: THREE.Object3D[], x: number, y: number): void {
+    explodeModels = models;
     if (explodeModels.length === 0) {
         explodeGauge.hide();
         return;

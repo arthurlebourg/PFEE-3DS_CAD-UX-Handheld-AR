@@ -58,8 +58,8 @@ const isRelease = (event: TutorialEvent): boolean =>
 
 /**
  * The nine gestures, in the only order the app allows: nothing can be scaled,
- * rotated or moved before a model exists in the scene, and the granularity
- * rail and the exploded view only exist once a piece is picked.
+ * rotated, moved or exploded before a model exists in the scene, and the
+ * granularity rail only exists once a piece is picked.
  *
  * There are no modes to switch between: picking a piece is what brings the
  * selection gestures, so the tour simply walks from the scene to the pieces.
@@ -128,7 +128,7 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
     {
         id: 'explode',
         title: 'Explode the model',
-        body: 'With a part selected, hold a finger for half a second, then drag up: the parts spread apart. Drag down to reassemble them.',
+        body: 'Hold a finger for half a second, then drag up: the parts spread apart. Drag down to reassemble them. With parts selected, only their models explode.',
         glyph: 'hold-up',
         hint: 'Wait for the ring under your finger to fill before dragging.',
         isComplete: (event, progress) => isRelease(event) && progress.explodeDelta >= MIN_EXPLODE_DELTA,
