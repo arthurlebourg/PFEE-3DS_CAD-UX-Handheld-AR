@@ -896,7 +896,7 @@ function hidePiece(mesh: THREE.Mesh): void {
 // -----------------------------------------------------------------------------
 
 /** Share of the screen height a slide covers from assembled to fully exploded. */
-const EXPLODE_SLIDE_FRACTION = 0.4;
+const EXPLODE_SLIDE_FRACTION = 0.24;
 
 let explodeModels: THREE.Object3D[] = [];
 
