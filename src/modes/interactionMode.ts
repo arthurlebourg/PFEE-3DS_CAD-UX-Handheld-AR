@@ -4,7 +4,8 @@
  * The recognizer owns raw touch input and classifies it into gestures; the
  * active state gives each gesture its meaning. There are no user-facing modes
  * any more: the state follows the selection. Scene (nothing selected): place,
- * move and delete models. Selection (pieces selected): hide, explode, widen.
+ * move, delete and explode models. Selection (pieces selected): hide,
+ * explode, widen.
  * Two-finger view gestures (zoom / rotate / tilt) mean the same in both.
  * Measure is the one state the user picks (Measure button, from Scene): a
  * crosshair places a ruler's ends.
@@ -45,6 +46,12 @@ export interface InteractionMode {
     onTap?(inputSource?: XRInputSource): void;
     onDoubleTap?(inputSource?: XRInputSource): void;
 
+    /**
+     * Whether a touch starting now may become a hold. Asked at touch start;
+     * missing means yes. A refused touch gets no countdown, so a long press
+     * stays a tap (e.g. placing the armed model).
+     */
+    acceptsHold?(): boolean;
     /**
      * A still finger started the hold countdown (for feedback under the
      * finger); onHoldCancel follows if it moves or lifts first. Only sent to

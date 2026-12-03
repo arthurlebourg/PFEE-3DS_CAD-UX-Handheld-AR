@@ -21,6 +21,14 @@ interface SceneModeDeps {
     updateMove(x: number, y: number): void;
     /** Ends the move; dropping on the trash deletes the model. */
     endMove(x: number, y: number): void;
+    /** Feedback under the finger while the hold counts down. */
+    showHoldPending(x: number, y: number): void;
+    hideHoldFeedback(): void;
+    /** Starts exploding the model under (x, y), or every model if there is none. */
+    beginExplode(x: number, y: number): void;
+    /** Vertical drag since the hold, in CSS pixels (negative = up). */
+    updateExplode(dy: number): void;
+    endExplode(): void;
 }
 
 /**
@@ -31,6 +39,11 @@ interface SceneModeDeps {
  *   is not armed, tapping a piece selects it, which enters the Selection state.
  * - Dragging one finger on a model moves it along the real surface; a trash
  *   appears while moving, and dropping the model on it deletes it.
+ * - Hold still a moment, then slide up to explode the model under the finger
+ *   (every model, if held over empty space), down to reassemble it. The
+ *   level stays on release. A finger that moves before the delay is a drag,
+ *   so moving and exploding never compete for the same touch. No hold while
+ *   placement is armed: a long press must still place the model.
  * - Two fingers drive the view (see ViewController).
  */
 export class SceneMode implements InteractionMode {
@@ -59,7 +72,9 @@ export class SceneMode implements InteractionMode {
 
     public enter(): void {}
 
-    public exit(): void {}
+    public exit(): void {
+        this.deps.hideHoldFeedback();
+    }
 
     public onTap(inputSource?: XRInputSource): void {
         if (this.armed) {
@@ -101,6 +116,30 @@ export class SceneMode implements InteractionMode {
 
     public onDragEnd(x: number, y: number): void {
         this.deps.endMove(x, y);
+    }
+
+    public acceptsHold(): boolean {
+        return !this.armed;
+    }
+
+    public onHoldPending(x: number, y: number): void {
+        this.deps.showHoldPending(x, y);
+    }
+
+    public onHoldCancel(): void {
+        this.deps.hideHoldFeedback();
+    }
+
+    public onHoldStart(x: number, y: number): void {
+        this.deps.beginExplode(x, y);
+    }
+
+    public onHoldMove(_dx: number, dy: number): void {
+        this.deps.updateExplode(dy);
+    }
+
+    public onHoldEnd(): void {
+        this.deps.endExplode();
     }
 
     public onPinchStart(): void {
