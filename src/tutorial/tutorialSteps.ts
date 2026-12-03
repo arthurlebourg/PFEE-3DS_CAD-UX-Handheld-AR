@@ -128,7 +128,7 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
     {
         id: 'explode',
         title: 'Explode the model',
-        body: 'Hold a finger for half a second, then drag up: the parts spread apart. Drag down to reassemble them. With parts selected, only their models explode.',
+        body: 'Hold a finger for a moment, until the ring fills, then drag up: the parts spread apart. Drag down to reassemble them. With parts selected, only their models explode.',
         glyph: 'hold-up',
         hint: 'Wait for the ring under your finger to fill before dragging.',
         isComplete: (event, progress) => isRelease(event) && progress.explodeDelta >= MIN_EXPLODE_DELTA,

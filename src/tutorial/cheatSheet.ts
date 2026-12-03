@@ -66,7 +66,7 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         {
             glyph: 'hold-up',
             title: 'Exploded view',
-            description: 'Hold for ½ s on a model (or on empty space for all of them), then drag up to separate parts, down to reassemble them.',
+            description: 'Hold for 0.4 s on a model (or on empty space for all of them), then drag up to separate parts, down to reassemble them.',
         },
         {
             glyph: 'ui-tap',
@@ -83,7 +83,7 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         {
             glyph: 'hold-up',
             title: 'Exploded view',
-            description: 'Hold for ½ s, then drag up to explode the models of the selected parts, down to reassemble them.',
+            description: 'Hold for 0.4 s, then drag up to explode the models of the selected parts, down to reassemble them.',
         },
         {
             glyph: 'double-tap',

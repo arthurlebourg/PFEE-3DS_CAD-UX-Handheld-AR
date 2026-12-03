@@ -2,7 +2,7 @@ import type { ModeManager } from '../modes/modeManager.js';
 import type { PinchState } from '../modes/interactionMode.js';
 
 /** Delay before a still finger becomes a hold (drives the exploded view). */
-export const HOLD_DELAY_MS = 500;
+export const HOLD_DELAY_MS = 400;
 /** A finger travelling this far before the hold delay is a drag, not a hold. */
 const DRAG_THRESHOLD_PX = 10;
 /** Two taps closer than this in time form a double tap. */

@@ -39,7 +39,7 @@ interface SceneModeDeps {
  *   is not armed, tapping a piece selects it, which enters the Selection state.
  * - Dragging one finger on a model moves it along the real surface; a trash
  *   appears while moving, and dropping the model on it deletes it.
- * - Hold half a second, then slide up to explode the model under the finger
+ * - Hold still a moment, then slide up to explode the model under the finger
  *   (every model, if held over empty space), down to reassemble it. The
  *   level stays on release. A finger that moves before the delay is a drag,
  *   so moving and exploding never compete for the same touch. No hold while

@@ -27,7 +27,7 @@ interface SelectionModeDeps {
  * - Tap toggles a piece in the selection (adds it, or drops it if already
  *   selected); tapping empty space clears it, which returns to the Scene state.
  * - Double tap hides the piece under the finger.
- * - Hold half a second anywhere, then slide up to explode the selection's
+ * - Hold still a moment anywhere, then slide up to explode the selection's
  *   models, down to reassemble them. The level stays on release.
  * - Two fingers drive the view (see ViewController).
  */
