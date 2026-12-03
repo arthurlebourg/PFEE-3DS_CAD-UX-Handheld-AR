@@ -1,4 +1,4 @@
-import { createIcons, Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal, Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check } from 'lucide';
+import { createIcons, Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal, Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check, LayoutPanelTop } from 'lucide';
 import type { ModeName } from '../modes/interactionMode.js';
 import { ModelPicker } from './modelPicker.js';
 
@@ -31,6 +31,8 @@ export interface UIManagerCallbacks {
     onPerfToggle?: (showPerf: boolean) => void;
     /** Opens the gesture cheat sheet. */
     onHelp?: () => void;
+    /** Toggles the detected-planes overlay (optional: only shown when plane-detection is supported). */
+    onTogglePlanes?: () => void;
 }
 
 /**
@@ -86,6 +88,9 @@ export class UIManager {
 
     // Dev-only gear radial menu
     private container = document.createElement('div');
+    private btnPlanes: HTMLButtonElement | null = null;
+    private planesActive = false;
+
     private btnGear = document.createElement('button');
     private btnDebug: HTMLButtonElement | null = null;
     private btnPerf: HTMLButtonElement | null = null;
@@ -130,6 +135,7 @@ export class UIManager {
             this.quickItem(this.btnReset, 'Reset'),
             this.quickItem(this.btnModel, 'Models'),
         );
+        // Planes button injected later via enablePlanesButton() when supported.
 
         // Quit and help share the top-left corner, away from the toolbar.
         this.btnExit.className = 'ar-exit-btn';
@@ -264,6 +270,7 @@ export class UIManager {
             }
         });
         this.addPointerDownListener(this.btnHelp,    () => this.callbacks.onHelp?.());
+        if (this.btnPlanes) this.addPointerDownListener(this.btnPlanes, () => this.togglePlanes());
         if (this.btnDebug) this.addPointerDownListener(this.btnDebug, () => this.toggleDebug());
         if (this.btnPerf)  this.addPointerDownListener(this.btnPerf,  () => this.togglePerf());
 
@@ -335,6 +342,23 @@ export class UIManager {
         this.updateUI();
     }
 
+    /**
+     * Adds the "Planes" toggle button to the quick column.
+     * Call once after the XR session confirms plane-detection is supported.
+     */
+    public enablePlanesButton(): void {
+        if (this.btnPlanes) return;
+        const btn = document.createElement('button');
+        btn.className = 'ar-quick-btn btn-planes';
+        btn.innerHTML = `<i data-lucide="layout-panel-top"></i>`;
+        btn.setAttribute('aria-label', 'Toggle detected planes');
+        btn.addEventListener('beforexrselect', (e) => e.preventDefault());
+        this.addPointerDownListener(btn, () => this.togglePlanes());
+        this.btnPlanes = btn;
+        this.quickContainer.appendChild(this.quickItem(btn, 'Planes'));
+        this.hydrateIcons();
+    }
+
     /** Hides the toolbar while a model is dragged, so it never covers the trash. */
     public setMoving(moving: boolean): void {
         this.moving = moving;
@@ -396,6 +420,7 @@ export class UIManager {
             icons: {
                 Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal,
                 Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check,
+                LayoutPanelTop,
             }
         });
     }
@@ -447,6 +472,14 @@ export class UIManager {
         this.showPerf = !this.showPerf;
         this.updateUI();
         this.callbacks.onPerfToggle?.(this.showPerf);
+    }
+
+    private togglePlanes(): void {
+        this.planesActive = !this.planesActive;
+        if (this.btnPlanes) {
+            this.btnPlanes.classList.toggle('active', this.planesActive);
+        }
+        this.callbacks.onTogglePlanes?.();
     }
 
     // -------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { isDevMode, setupDevMode } from './devMode.js';
 
 import { UIManager } from './ui/uiManager.js';
+import { StartScreen } from './ui/startScreen.js';
 import { PerfProbe } from './ui/perf.js';
 import { PickHelper } from './scene/picking.js';
 import { SceneRotator, realToScene } from './scene/sceneRotator.js';
@@ -29,6 +30,8 @@ import { ExplodeGauge } from './ui/explodeGauge.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
 import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
+import { PlaneDetector } from './scene/planeDetector.js';
+import { SurfacePainter } from './scene/surfacePainter.js';
 
 const modules = import.meta.glob('../assets/*.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 const modelUrls: Record<string, string> = {};
@@ -104,6 +107,9 @@ let explodeController: ExplodeController;
 let hiddenParts: HiddenParts;
 let spatialMappingOverlay: SpatialMappingOverlay;
 let historyManager: HistoryStack;
+let planeDetector: PlaneDetector;
+let surfacePainter: SurfacePainter;
+
 
 /** The model being dragged, and where the drag started (see beginMove). */
 interface MoveState {
@@ -175,6 +181,8 @@ function init(): void {
     xrRig.add(controller2);
 
     pickHelper = new PickHelper();
+    planeDetector = new PlaneDetector(scene, xrRig);
+    surfacePainter = new SurfacePainter(xrRig);
     placementOverlay = new PlacementOverlay(scene);
     hierarchySlider = new HierarchySlider((node, level) => {
         pickHelper.selectNode(node);
@@ -207,6 +215,7 @@ function init(): void {
             onRedo: () => historyManager.redo(),
             onPerfToggle: (showPerf) => perf.setVisible(showPerf),
             onHelp: () => tutorial.toggleCheatSheet(),
+            onTogglePlanes: () => surfacePainter.setVisible(!surfacePainter.visible),
         },
         availableModels,
         isDevMode  // ← active les boutons debug (perf, picking colors) en dev uniquement
@@ -418,23 +427,30 @@ function init(): void {
     } else {
         const arButtonOptions = {
             requiredFeatures: ['hit-test'],
-            optionalFeatures: ['dom-overlay'],
+            optionalFeatures: ['dom-overlay', 'plane-detection'],
             domOverlay: { root: document.body },
         };
-        const button = ARButton.createButton(renderer, arButtonOptions);
-        document.body.appendChild(button);
+        const arBtn = ARButton.createButton(renderer, arButtonOptions);
+        const startScreen = new StartScreen();
+        void startScreen.attach().then(() => startScreen.adoptARButton(arBtn));
 
         renderer.xr.addEventListener('sessionstart', () => {
+            startScreen.dismiss();
             // Its "STOP AR" sits bottom centre, where the toolbar goes; the
             // Quit icon in the top-left corner replaces it in session.
-            button.style.visibility = 'hidden';
+            arBtn.style.visibility = 'hidden';
             uiManager.toggleVisibility(true);
             spatialMappingOverlay.start();
             placementOverlay.setVisible(true);
             measureTool.setVisible(true);
+
+            const session = renderer.xr.getSession()!;
+            planeDetector.onSessionStart(session);
+            uiManager.enablePlanesButton();
         });
         renderer.xr.addEventListener('sessionend', () => {
-            button.style.visibility = '';
+            arBtn.style.visibility = '';
+            startScreen.dismiss();
             uiManager.toggleVisibility(false);
             perf.setVisible(false);
             tutorial.stop();
@@ -444,6 +460,8 @@ function init(): void {
             measureTool.setVisible(false);
             clearSelection();
             modeManager.setMode('scene');
+            planeDetector.onSessionEnd();
+            surfacePainter.clear();
         });
     }
 
@@ -1312,8 +1330,11 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
             } else if (pose && placementArmed && previewModel) {
                 const inRange = placementOverlay.updateReticle(posePosition, poseRotation, xrRig);
 
-                previewModel.userData.physicalPosition = posePosition.clone();
-                previewModel.userData.physicalRotation = poseRotation.clone();
+                surfacePainter.addPoint(posePosition);
+
+                const snappedPosition = surfacePainter.snapToSurface(posePosition);
+
+                previewModel.userData.physicalPosition = snappedPosition.clone();
                 previewModel.userData.placementAllowed = inRange;
 
                 // Show the ghost preview only when placement is valid.
@@ -1321,9 +1342,7 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
 
                 if (inRange) {
                     // Map the real hit pose through the rig (scale and rotation)
-                    realToScene(xrRig, posePosition, poseRotation, previewModel.position, previewModel.quaternion);
-
-                    // Set scale from currentScaleMatrix (auto-fit scale)
+                    realToScene(xrRig, snappedPosition, poseRotation, previewModel.position, previewModel.quaternion);                    // Set scale from currentScaleMatrix (auto-fit scale)
                     const modelScale = new THREE.Vector3();
                     const modelRot = new THREE.Quaternion();
                     const modelPos = new THREE.Vector3();
@@ -1339,6 +1358,12 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         if (referenceSpace && spatialMappingOverlay) {
             spatialMappingOverlay.updateWebXR(hasSurface);
         }
+
+        if (referenceSpace) {
+            planeDetector.update(frame, referenceSpace);
+        }
+        surfacePainter.update();
+
     }
     if (placementDebug) {
         updatePlacementDebug();
