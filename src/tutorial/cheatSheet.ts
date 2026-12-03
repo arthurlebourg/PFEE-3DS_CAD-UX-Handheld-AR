@@ -34,7 +34,7 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         {
             glyph: 'pinch',
             title: 'Zoom / Scale',
-            description: 'Pinch or spread two fingers to adjust the scene size (10% to 1000%).',
+            description: 'Pinch or spread two fingers to adjust the scene size (10% to 1000%). It sticks at 100%, the size the model was placed at.',
         },
         {
             glyph: 'tilt',
