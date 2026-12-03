@@ -14,6 +14,21 @@ export interface ExplodeControllerDeps {
 /** Parts never fly further than this explosion factor. */
 export const MAX_EXPLODE_FACTOR = 1.5;
 
+/** Length of the nudge when a hold fires, and of its undoing when the finger lifts without sliding. */
+const NUDGE_MS = 220;
+
+/** A model's factor easing between two values, advanced by {@link ExplodeController.tick}. */
+interface FactorTween {
+    from: number;
+    to: number;
+    elapsed: number;
+}
+
+/** Fast start, soft landing: the parts part at once, then settle. */
+function easeOutCubic(t: number): number {
+    return 1 - (1 - t) ** 3;
+}
+
 /** Per-mesh data cached by {@link prepare}, in the model root's frame. */
 interface ExplodeMeshData {
     rest: THREE.Vector3;
@@ -42,6 +57,12 @@ export class ExplodeController {
 
     private gestureModels: THREE.Object3D[] = [];
     private gestureStart = new Map<THREE.Object3D, number>();
+    /** Factor each gesture model slides from: its start, or the nudge if that is higher. */
+    private gestureBase = new Map<THREE.Object3D, number>();
+    /** Current slide, added on top of each gesture model's (possibly easing) base. */
+    private gestureDelta = 0;
+    /** Running nudges (to the base) and their undoing (back to the start). */
+    private tweens = new Map<THREE.Object3D, FactorTween>();
 
     constructor(deps: ExplodeControllerDeps) {
         this.deps = deps;
@@ -57,7 +78,30 @@ export class ExplodeController {
         return out.set(0, lift * model.scale.y, 0).applyQuaternion(model.quaternion);
     }
 
+    /** Sets a model's factor at once, stopping any nudge running on it (undo, reset). */
     public setFactor(model: THREE.Object3D, factor: number): void {
+        this.tweens.delete(model);
+        this.applyFactor(model, factor);
+    }
+
+    /** True while a nudge or its undoing is easing. */
+    public get isAnimating(): boolean {
+        return this.tweens.size > 0;
+    }
+
+    /** Advances the running nudges; call once per rendered frame. */
+    public tick(deltaMs: number): void {
+        for (const [model, tween] of this.tweens) {
+            tween.elapsed += deltaMs;
+            const t = Math.min(1, tween.elapsed / NUDGE_MS);
+            const value = tween.from + (tween.to - tween.from) * easeOutCubic(t);
+            const inGesture = this.gestureBase.has(model);
+            this.applyFactor(model, inGesture ? value + this.gestureDelta : value);
+            if (t >= 1) this.tweens.delete(model);
+        }
+    }
+
+    private applyFactor(model: THREE.Object3D, factor: number): void {
         const clamped = clamp(factor, 0, MAX_EXPLODE_FACTOR);
         const meshes = this.prepare(model);
 
@@ -75,25 +119,72 @@ export class ExplodeController {
         this.deps.onFactorChange?.(model, clamped);
     }
 
-    /** Freezes the models a hold-and-drag explodes, and their starting factors. */
-    public beginGesture(models: THREE.Object3D[]): void {
+    /**
+     * Freezes the models a hold-and-drag explodes, and their starting factors.
+     * Models less exploded than `nudge` ease up to it, so the user sees the
+     * hold took before sliding; the slide then starts from there.
+     */
+    public beginGesture(models: THREE.Object3D[], nudge = 0): void {
         this.gestureModels = models;
-        this.gestureStart = new Map(models.map((model) => [model, this.getFactor(model)]));
-    }
+        this.gestureDelta = 0;
+        // A model still easing back from the last hold starts where it is headed.
+        const startOf = (model: THREE.Object3D) => this.tweens.get(model)?.to ?? this.getFactor(model);
+        this.gestureStart = new Map(models.map((model) => [model, startOf(model)]));
+        this.gestureBase = new Map(models.map((model) => [model, Math.max(startOf(model), nudge)]));
 
-    /** Applies a factor change, relative to the gesture start, to every gesture model. */
-    public updateGesture(delta: number): void {
-        for (const model of this.gestureModels) {
-            this.setFactor(model, (this.gestureStart.get(model) ?? 0) + delta);
+        for (const [model, base] of this.gestureBase) {
+            const current = this.getFactor(model);
+            if (current === base) {
+                this.tweens.delete(model);
+            } else {
+                this.tweens.set(model, { from: current, to: base, elapsed: 0 });
+            }
         }
     }
 
-    /** One undoable step per gesture. */
-    public endGesture(): void {
+    /** Applies a factor change, relative to the gesture base, to every gesture model. */
+    public updateGesture(delta: number): void {
+        this.gestureDelta = delta;
+        for (const model of this.gestureModels) {
+            // A model still easing to its base follows on the next tick.
+            if (this.tweens.has(model)) continue;
+            this.applyFactor(model, (this.gestureBase.get(model) ?? 0) + delta);
+        }
+    }
+
+    /**
+     * One undoable step per gesture. With `keep` false (the finger never
+     * slid), the models ease back to their starting factors, nudge included,
+     * and nothing reaches the history: a hold alone changes nothing.
+     */
+    public endGesture(keep = true): void {
         const start = this.gestureStart;
-        const end = new Map(this.gestureModels.map((model) => [model, this.getFactor(model)]));
+        const base = this.gestureBase;
+        const delta = this.gestureDelta;
+        const models = this.gestureModels;
         this.gestureModels = [];
         this.gestureStart = new Map();
+        this.gestureBase = new Map();
+        this.gestureDelta = 0;
+
+        if (!keep) {
+            for (const model of models) {
+                const from = this.getFactor(model);
+                const to = start.get(model) ?? 0;
+                if (from === to) {
+                    this.tweens.delete(model);
+                } else {
+                    this.tweens.set(model, { from, to, elapsed: 0 });
+                }
+            }
+            return;
+        }
+
+        // A nudge cut short by a quick slide lands where the slide put it.
+        for (const model of models) {
+            if (this.tweens.has(model)) this.setFactor(model, (base.get(model) ?? 0) + delta);
+        }
+        const end = new Map(models.map((model) => [model, this.getFactor(model)]));
 
         const changed = [...end].some(([model, factor]) => Math.abs(factor - (start.get(model) ?? 0)) > 0.01);
         if (!changed) return;

@@ -335,8 +335,7 @@ function init(): void {
             updateExplode(dy);
         },
         endExplode: () => {
-            explodeController.endGesture();
-            explodeGauge.hide();
+            endExplode();
         },
     };
 
@@ -897,8 +896,18 @@ function hidePiece(mesh: THREE.Mesh): void {
 
 /** Share of the screen height a slide covers from assembled to fully exploded. */
 const EXPLODE_SLIDE_FRACTION = 0.24;
+/**
+ * Factor an assembled model eases open to as soon as the hold fires (a
+ * tenth of the gauge): the parts visibly part, so the user knows the slide
+ * will work.
+ */
+const EXPLODE_NUDGE_FACTOR = 0.15;
+/** A slide shorter than this is finger jitter: releasing undoes the nudge. */
+const EXPLODE_SLIDE_MIN_PX = 10;
 
 let explodeModels: THREE.Object3D[] = [];
+/** Whether the finger has slid since the hold fired. */
+let explodeSlid = false;
 
 /** The models holding the selection, in placement order. */
 function selectionModels(): THREE.Object3D[] {
@@ -917,17 +926,27 @@ function beginExplode(models: THREE.Object3D[], x: number, y: number): void {
         return;
     }
 
-    explodeController.beginGesture(explodeModels);
+    explodeSlid = false;
+    explodeController.beginGesture(explodeModels, EXPLODE_NUDGE_FACTOR);
     navigator.vibrate?.(10);
     explodeGauge.showActive(x, y, explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
 }
 
 function updateExplode(dy: number): void {
     if (explodeModels.length === 0) return;
+    if (Math.abs(dy) >= EXPLODE_SLIDE_MIN_PX) explodeSlid = true;
 
     const delta = (-dy / (window.innerHeight * EXPLODE_SLIDE_FRACTION)) * MAX_EXPLODE_FACTOR;
     explodeController.updateGesture(delta);
     explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+}
+
+function endExplode(): void {
+    explodeGauge.hide();
+    if (explodeModels.length === 0) return;
+
+    explodeController.endGesture(explodeSlid);
+    explodeModels = [];
 }
 
 // -----------------------------------------------------------------------------
@@ -1281,7 +1300,14 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     perf.frame(_timestamp);
     devTick?.();
 
-    hiddenParts.tick(lastFrameTime === null ? 0 : _timestamp - lastFrameTime);
+    const frameMs = lastFrameTime === null ? 0 : _timestamp - lastFrameTime;
+    hiddenParts.tick(frameMs);
+    if (explodeController.isAnimating) {
+        explodeController.tick(frameMs);
+        if (explodeModels.length > 0) {
+            explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+        }
+    }
     lastFrameTime = _timestamp;
 
     if (isDevMode && spatialMappingOverlay) {
