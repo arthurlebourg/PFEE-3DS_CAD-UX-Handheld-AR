@@ -30,6 +30,7 @@ import { ScaleIndicator } from './ui/scaleIndicator.js';
 import { SelectionPulse } from './ui/selectionPulse.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
+import { MiniMapOverlay, type MiniMapPoint } from './ui/miniMapOverlay.js';
 import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
 
 const modules = import.meta.glob('../assets/*.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
@@ -90,6 +91,7 @@ let scaleIndicator: ScaleIndicator;
 let selectionPulse: SelectionPulse;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
+let miniMapOverlay: MiniMapOverlay;
 /** Previous animation-loop timestamp, to advance the fades. */
 let lastFrameTime: number | null = null;
 
@@ -231,6 +233,8 @@ function init(): void {
     trashZone.attach(document.body);
     measureOverlay = new MeasureOverlay();
     measureOverlay.attach(document.body);
+    miniMapOverlay = new MiniMapOverlay(isDevMode);
+    miniMapOverlay.attach(document.body);
 
     measureTool = new MeasureTool(xrRig, {
         probeModel: () => modelPointAtCenter(),
@@ -1428,10 +1432,61 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         measureOverlay.update(measureTool.target, measureTool.nextEnd);
         uiManager.setMeasureCanAdd(measureTool.target !== null);
     }
+    updateMiniMap();
 
     if (uiManager.showPickingColors) {
         pickHelper.renderPickingDebug(renderer, scene, camera);
     } else {
         renderer.render(scene, camera);
     }
+}
+
+const miniMapFrustum = new THREE.Frustum();
+const miniMapProjScreen = new THREE.Matrix4();
+const miniMapInvRig = new THREE.Matrix4();
+const miniMapBox = new THREE.Box3();
+const miniMapVec = new THREE.Vector3();
+const miniMapCamPos = new THREE.Vector3();
+const miniMapCamDir = new THREE.Vector3();
+const MINI_MAP_ZERO: MiniMapPoint = { x: 0, z: 0 };
+
+function updateMiniMap(): void {
+    if (!spatialMappingOverlay.isComplete) {
+        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+        return;
+    }
+
+    const cam = viewCamera();
+    cam.updateMatrixWorld();
+    xrRig.updateMatrixWorld();
+    miniMapProjScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    miniMapFrustum.setFromProjectionMatrix(miniMapProjScreen);
+    miniMapInvRig.copy(xrRig.matrixWorld).invert();
+
+    const offscreenModels: MiniMapPoint[] = [];
+    for (const model of allModels()) {
+        if (!isShown(model)) continue;
+        miniMapBox.setFromObject(model);
+        if (miniMapBox.isEmpty()) continue;
+        if (miniMapFrustum.intersectsBox(miniMapBox)) {
+            miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+            return;
+        }
+        miniMapBox.getCenter(miniMapVec).applyMatrix4(miniMapInvRig);
+        offscreenModels.push({ x: miniMapVec.x, z: miniMapVec.z });
+    }
+
+    if (offscreenModels.length === 0) {
+        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+        return;
+    }
+
+    cam.getWorldPosition(miniMapCamPos).applyMatrix4(miniMapInvRig);
+    cam.getWorldDirection(miniMapCamDir).transformDirection(miniMapInvRig);
+    miniMapOverlay.update(
+        true,
+        { x: miniMapCamPos.x, z: miniMapCamPos.z },
+        { x: miniMapCamDir.x, z: miniMapCamDir.z },
+        offscreenModels,
+    );
 }
