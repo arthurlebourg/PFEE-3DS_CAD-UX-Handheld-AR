@@ -7,6 +7,8 @@ interface MeasureModeDeps {
     onEnter(): void;
     /** Hides the crosshair; the ruler stays in the room. */
     onExit(): void;
+    /** User tapped the screen instead of the toolbar's + button. */
+    onScreenTap?(): void;
 }
 
 /**
@@ -32,6 +34,10 @@ export class MeasureMode implements InteractionMode {
 
     public exit(): void {
         this.deps.onExit();
+    }
+
+    public onTap(): void {
+        this.deps.onScreenTap?.();
     }
 
     public onPinchStart(): void {

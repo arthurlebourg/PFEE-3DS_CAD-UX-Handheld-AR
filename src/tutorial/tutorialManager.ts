@@ -23,6 +23,8 @@ export interface TutorialManagerDeps {
     currentMode: () => ModeName;
     /** Undoes what the tour did to the scene (explode, hidden parts, scale). */
     resetScene: () => void;
+    /** Called when the user declines or quits the tour ("Later" / "Quit"). */
+    onDismiss?: () => void;
     /** Dev mode has no hit-testing, so AR-only steps are unreachable there. */
     isDevMode?: boolean;
 }
@@ -85,15 +87,25 @@ export class TutorialManager {
         this.cheatSheet = new CheatSheet(() => this.replay());
     }
 
+    public get isRunning(): boolean {
+        return this.running;
+    }
+
+    /** True while any tutorial card or modal is on screen. */
+    public get isActive(): boolean {
+        return this.running || this.overlay.isVisible;
+    }
+
     public attach(parent: HTMLElement): void {
         this.overlay.attach(parent);
         this.cheatSheet.attach(parent);
     }
 
-    /** Offers the tour unless the user already saw it through. */
-    public offerOnFirstRun(): void {
-        if (this.hasSeenTutorial()) return;
+    /** Offers the tour unless the user already saw it through. Returns whether offered. */
+    public offerOnFirstRun(): boolean {
+        if (this.hasSeenTutorial()) return false;
         this.overlay.showWelcome(this.steps.length);
+        return true;
     }
 
     /** Restarts the tour from the beginning, on demand. */
@@ -168,6 +180,7 @@ export class TutorialManager {
         this.teardown();
         this.rememberTutorialSeen();
         this.overlay.hideAll();
+        this.deps.onDismiss?.();
     }
 
     private teardown(): void {

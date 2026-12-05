@@ -25,6 +25,7 @@ import { TutorialEventBus } from './tutorial/tutorialEvents.js';
 import { TutorialManager } from './tutorial/tutorialManager.js';
 import { PlacementOverlay } from './ui/placementOverlay.js';
 import { HierarchySlider } from './ui/hierarchySlider.js';
+import { HintToast } from './ui/hintToast.js';
 import { ExplodeGauge } from './ui/explodeGauge.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
@@ -83,6 +84,7 @@ let gestureRecognizer: GestureRecognizer;
 let modeManager: ModeManager;
 let tutorial: TutorialManager;
 let placementOverlay: PlacementOverlay;
+let hintToast: HintToast;
 let explodeGauge: ExplodeGauge;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
@@ -190,15 +192,26 @@ function init(): void {
 
     uiManager = new UIManager(
         {
-            onModelSelect: (modelName) => loadModel(modelName),
+            onModelSelect: (modelName) => {
+                loadModel(modelName);
+                if (!isDevMode) {
+                    hintToast.show('model-armed', 'Aim at a detected flat surface and tap the screen to place the model.');
+                }
+            },
             onReset: () => resetScene(),
             onInvertSelection: () => invertSelection(),
             onShowAll: () => hiddenParts.showAll(true),
-            onCloseSelection: () => clearSelection(),
+            onCloseSelection: () => {
+                clearSelection();
+                hintToast.show('view-gestures', 'Pinch or spread two fingers to adjust scene size, twist to rotate, or drag up or down to tilt.');
+            },
             onMeasure: () => modeManager.setMode('measure'),
             onMeasureAddPoint: () => {
                 if (measureTool.addPoint()) {
                     navigator.vibrate?.(10);
+                    if (measureTool.nextEnd === 'new') {
+                        hintToast.show('measure-complete', 'Tap "Done" to go back (the ruler stays in the room), or + to start a new ruler.');
+                    }
                 }
             },
             onMeasureDone: () => modeManager.setMode('scene'),
@@ -206,7 +219,10 @@ function init(): void {
             onUndo: () => historyManager.undo(),
             onRedo: () => historyManager.redo(),
             onPerfToggle: (showPerf) => perf.setVisible(showPerf),
-            onHelp: () => tutorial.toggleCheatSheet(),
+            onHelp: () => {
+                hintToast.hide();
+                tutorial.toggleCheatSheet();
+            },
         },
         availableModels,
         isDevMode  // ← active les boutons debug (perf, picking colors) en dev uniquement
@@ -214,6 +230,11 @@ function init(): void {
 
     uiManager.attach(document.body);
     placementOverlay.attach(document.body);
+    hintToast = new HintToast(
+        () => tutorial?.isActive || !spatialMappingOverlay?.isComplete,
+        () => uiManager.getSpotlightRect('help'),
+    );
+    hintToast.attach(document.body);
     uiManager.updateHistoryState(false, false);
     sceneRotator = new SceneRotator();
 
@@ -238,7 +259,9 @@ function init(): void {
     spatialMappingOverlay = new SpatialMappingOverlay(() => {
         if (!isDevMode) {
             sceneMode.arm();
-            tutorial.offerOnFirstRun();
+            if (!tutorial.offerOnFirstRun()) {
+                hintToast.show('model-armed', 'Aim at a detected flat surface and tap the screen to place the model.');
+            }
         } else {
             if (devModel) {
                 devModel.visible = true;
@@ -259,7 +282,11 @@ function init(): void {
     view = new ViewController({
         onRigScale: (scale) => {
             updateRigScale(scale);
-            tutorialEvents.emit({ kind: 'scale-changed', perceived: 1 / scale });
+            const perceived = 1 / scale;
+            tutorialEvents.emit({ kind: 'scale-changed', perceived });
+            if ((placedModels.length > 0 || isDevMode) && Math.abs(perceived - 1) > 0.1) {
+                hintToast.markSeen('view-gestures');
+            }
         },
         beginSceneRotation: () => {
             gestureYaw = 0;
@@ -278,9 +305,11 @@ function init(): void {
             if (placedModels.length === 0) return;
             if (yawDelta !== 0) {
                 tutorialEvents.emit({ kind: 'scene-rotated', deltaRad: yawDelta });
+                hintToast.markSeen('view-gestures');
             }
             if (tiltDelta !== 0) {
                 tutorialEvents.emit({ kind: 'scene-tilted', deltaRad: tiltDelta });
+                hintToast.markSeen('view-gestures');
             }
         },
         getSceneTransform: () => sceneRotator.getTransform(),
@@ -324,8 +353,11 @@ function init(): void {
             if (previewModel?.visible && loadedModel && previewModel.userData.placementAllowed !== false) {
                 placeModel();
                 tutorialEvents.emit({ kind: 'model-placed' });
+                hintToast.markSeen('model-armed');
+                hintToast.show('after-place', 'Tap a part to enter selection mode, or drag a finger on a model to move it on the surface.');
                 return true;
             }
+            hintToast.show('place-no-surface', 'Aim at a detected flat surface and tap the screen to place the model.', 2);
             return false;
         },
         pickMesh,
@@ -371,8 +403,19 @@ function init(): void {
             updateExplode(dy);
         },
         endExplode: () => {
+            const exploded = explodeModels.some((model) => explodeController.getFactor(model) > 0.1);
             explodeController.endGesture();
             explodeGauge.hide();
+            if (exploded) {
+                hintToast.show('selection-hide', 'Double-tap a part to temporarily hide it and see inside.');
+            }
+        },
+        onInvalidDrag: () => {
+            hintToast.show(
+                'selection-drag-trap',
+                'Hold for ½ s, then drag up to separate parts — or tap empty space to deselect all and move the model.',
+                2,
+            );
         },
     });
 
@@ -381,11 +424,15 @@ function init(): void {
         onEnter: () => {
             measureTool.setActive(true);
             measureOverlay.setVisible(true);
+            hintToast.show('measure-hint', 'Aim the crosshair at a part or a surface and tap + for each end.');
         },
         onExit: () => {
             measureTool.setActive(false);
             measureOverlay.setVisible(false);
             uiManager.setMeasureCanAdd(false);
+        },
+        onScreenTap: () => {
+            hintToast.show('measure-tap-trap', 'Aim the crosshair at a part or a surface and tap + in the toolbar for each end.', 2);
         },
     });
 
@@ -408,6 +455,11 @@ function init(): void {
         currentMode: () => modeManager.currentName,
         resetScene: () => {
             resetSceneState();
+        },
+        onDismiss: () => {
+            if (!isDevMode && sceneMode.isArmed && placedModels.length === 0) {
+                hintToast.show('model-armed', 'Aim at a detected flat surface and tap the screen to place the model.');
+            }
         },
         isDevMode,
     });
@@ -440,6 +492,7 @@ function init(): void {
             tutorial.stop();
             spatialMappingOverlay.hide();
             placementOverlay.setVisible(false);
+            hintToast.hide();
             explodeGauge.hide();
             measureTool.setVisible(false);
             clearSelection();
@@ -772,6 +825,7 @@ function deleteModel(model: THREE.Object3D): void {
 
     removeModel(model);
     tutorialEvents.emit({ kind: 'model-deleted' });
+    hintToast.show('undo-delete', 'Model deleted — tap the top-right arrow to undo.', 2);
 
     historyManager.push({
         description: 'Delete model',
@@ -812,6 +866,7 @@ let justDeselected: THREE.Mesh[] = [];
  * clears the selection.
  */
 function togglePiece(mesh: THREE.Mesh | null): void {
+    const hadSelection = pickHelper.selectedMeshes.length > 0;
     justDeselected = [];
     if (mesh) {
         const isNewSelection = !pickHelper.selectedMeshes.includes(mesh);
@@ -821,11 +876,21 @@ function togglePiece(mesh: THREE.Mesh | null): void {
         }
         pickHelper.handleMeshSelection(mesh);
         if (isNewSelection) {
-            hierarchySlider.setHierarchy(pickHelper.getSelectableAncestorChain(mesh));
+            const chain = pickHelper.getSelectableAncestorChain(mesh);
+            hierarchySlider.setHierarchy(chain);
+            const shown = chain.length >= 2
+                ? hintToast.show('selection-tools', 'Drag on the left vertical rail to expand selection, or hold for ½ s and drag up to separate parts.')
+                : hintToast.show('selection-explode', 'Hold for ½ s, then drag up to separate parts, down to reassemble them.');
+            if (!shown && hadSelection) {
+                hintToast.show('selection-hide', 'Double-tap a part to temporarily hide it and see inside.');
+            }
         }
         tutorialEvents.emit({ kind: 'part-picked' });
     } else {
         pickHelper.clearSelection();
+        if (hadSelection) {
+            hintToast.show('view-gestures', 'Pinch or spread two fingers to adjust scene size, twist to rotate, or drag up or down to tilt.');
+        }
     }
     syncState();
 }
@@ -856,6 +921,8 @@ function hidePiece(mesh: THREE.Mesh): void {
     }
     hiddenParts.hide(meshes);
     tutorialEvents.emit({ kind: 'part-hidden' });
+    hintToast.markSeen('selection-hide');
+    hintToast.show('undo-hide', 'Tap "Show all" in the toolbar to reveal all hidden parts, or the top-right arrow to undo.', 2);
     syncState();
 }
 
@@ -1055,6 +1122,7 @@ function endMove(x: number, y: number): void {
     if (endSurface.distanceTo(startSurface) < 0.001) return;
 
     tutorialEvents.emit({ kind: 'model-moved' });
+    hintToast.show('view-gestures', 'Pinch or spread two fingers to adjust scene size, twist to rotate, or drag up or down to tilt.');
     historyManager.push({
         description: 'Move model',
         undo: () => {
@@ -1153,6 +1221,7 @@ function resetScene(): void {
     const previousRuler = measureTool.getPoints();
 
     doResetScene();
+    hintToast.show('undo-reset', 'Scene reset — tap the top-right arrow to undo.', 2);
 
     historyManager.push({
         description: 'Reset scene',

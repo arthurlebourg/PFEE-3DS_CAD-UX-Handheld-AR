@@ -77,6 +77,10 @@ export class TutorialOverlay {
         window.addEventListener('resize', this.onResize);
     }
 
+    public get isVisible(): boolean {
+        return this.card.classList.contains('visible') || this.modal.classList.contains('visible');
+    }
+
     public destroy(): void {
         window.removeEventListener('resize', this.onResize);
         this.root.remove();

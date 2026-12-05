@@ -18,6 +18,8 @@ interface SelectionModeDeps {
     /** Vertical drag since the hold, in CSS pixels (negative = up). */
     updateExplode(dy: number): void;
     endExplode(): void;
+    /** A one-finger drag started before the hold delay elapsed. */
+    onInvalidDrag?(): void;
 }
 
 /**
@@ -75,6 +77,11 @@ export class SelectionMode implements InteractionMode {
 
     public onHoldEnd(): void {
         this.deps.endExplode();
+    }
+
+    public onDragStart(): boolean {
+        this.deps.onInvalidDrag?.();
+        return false;
     }
 
     public onPinchStart(): void {
