@@ -1,4 +1,3 @@
-import type { ModeName } from '../modes/interactionMode.js';
 import type { UITarget } from '../ui/uiManager.js';
 import type { GlyphName } from './gestureGlyphs.js';
 import type { TutorialEvent } from './tutorialEvents.js';
@@ -8,11 +7,13 @@ import type { TutorialEvent } from './tutorialEvents.js';
  *
  * Continuous gestures are validated against these accumulators rather than
  * against a single event: without a threshold, a 2 px twitch of a pinch marks
- * "ajuster l'échelle" as learned and the user moves on having learned nothing.
+ * "Adjust the scale" as learned and the user moves on having learned nothing.
  */
 export interface StepProgress {
-    /** Accumulated absolute yaw applied through the joystick, in radians. */
+    /** Accumulated absolute yaw applied through the two-finger twist, in radians. */
     rotationRad: number;
+    /** Accumulated absolute tilt applied through the two-finger vertical drag, in radians. */
+    tiltRad: number;
     /** Widest perceived-scale ratio reached since the step started (>= 1). */
     scaleSpread: number;
     /** Largest explode-factor swing since the step started. */
@@ -21,18 +22,15 @@ export interface StepProgress {
 
 export interface TutorialStep {
     id: string;
-    /**
-     * Mode the gesture belongs to. The step is not blocking — if the user
-     * wanders into the other mode the card nudges them back instead of
-     * trapping them.
-     */
-    mode?: ModeName;
     title: string;
     body: string;
     glyph: GlyphName;
     /** UI element to ring. Only set it for elements that are actually visible. */
     spotlight?: UITarget;
-    /** Dim the scene around the spotlight. UI steps only — see the note below. */
+    /**
+     * Dim the scene around the spotlight. UI steps only: dimming passthrough
+     * while asking someone to aim at a real table is actively hostile.
+     */
     scrim?: boolean;
     /** Shown after a while without progress, or immediately in dev mode. */
     hint: string;
@@ -45,6 +43,8 @@ export interface TutorialStep {
 const MIN_SCALE_SPREAD = 1.25;
 /** A rotation counts at 20°: past any accidental drift, short of a chore. */
 const MIN_ROTATION_RAD = (20 * Math.PI) / 180;
+/** A tilt counts at 15°: the gesture has a 20 px dead zone already. */
+const MIN_TILT_RAD = (15 * Math.PI) / 180;
 /** An explosion counts at a fifth of the maximum factor. */
 const MIN_EXPLODE_DELTA = 0.3;
 
@@ -58,94 +58,87 @@ const isRelease = (event: TutorialEvent): boolean =>
 
 /**
  * The nine gestures, in the only order the app allows: nothing can be scaled,
- * rotated or inspected before a model exists in the scene, and the granularity
- * rail only exists once a piece is picked.
+ * rotated or moved before a model exists in the scene, and the granularity
+ * rail and the exploded view only exist once a piece is picked.
  *
- * Only step 5 dims the scene. Dimming passthrough while asking someone to aim
- * at a real table is actively hostile, so gesture steps get a ring and no scrim.
+ * There are no modes to switch between: picking a piece is what brings the
+ * selection gestures, so the tour simply walks from the scene to the pieces.
+ * Deleting (dropping a model on the trash) stays out of it, as it would take
+ * away the model the next steps need; the cheat sheet covers it.
  */
 export const TUTORIAL_STEPS: TutorialStep[] = [
     {
         id: 'place',
-        mode: 'edit',
-        title: 'Poser le modèle',
-        body: "Visez une surface plane : un aperçu translucide apparaît. Touchez l'écran pour poser le modèle.",
+        title: 'Place the model',
+        body: 'Aim at a flat surface: a translucent preview appears. Tap the screen to place the model.',
         glyph: 'tap',
-        hint: "Aucun aperçu ? Reculez un peu et visez un sol ou une table bien éclairés.",
+        hint: 'No preview? Step back a little and aim at a well-lit floor or table.',
         needsAR: true,
         isComplete: (event) => event.kind === 'model-placed',
     },
     {
         id: 'scale',
-        mode: 'edit',
-        title: "Ajuster l'échelle",
-        body: 'Pincez à deux doigts pour agrandir ou réduire la scène entière.',
+        title: 'Adjust the scale',
+        body: 'Pinch or spread two fingers to make the whole scene bigger or smaller.',
         glyph: 'pinch',
-        hint: "Posez deux doigts sur l'écran, puis écartez-les franchement.",
+        hint: 'Put two fingers on the screen, then clearly spread them apart.',
         isComplete: (event, progress) => isRelease(event) && progress.scaleSpread >= MIN_SCALE_SPREAD,
     },
     {
         id: 'rotate',
-        mode: 'edit',
-        title: 'Faire tourner la scène',
-        body: 'Maintenez un doigt appuyé une seconde : un joystick apparaît. Glissez ensuite vers la gauche ou la droite.',
-        glyph: 'hold-drag',
-        hint: 'Gardez le doigt immobile une seconde complète, sans le lever, puis glissez horizontalement.',
+        title: 'Rotate the scene',
+        body: 'Put two fingers on the screen and twist them, as if turning a map.',
+        glyph: 'twist',
+        hint: 'Keep the same gap between your fingers and clearly turn them around their middle.',
         isComplete: (event, progress) => isRelease(event) && progress.rotationRad >= MIN_ROTATION_RAD,
     },
     {
-        id: 'select',
-        mode: 'edit',
-        title: 'Sélectionner un modèle',
-        body: 'Touchez le modèle posé. Les boutons Supprimer et Réinitialiser apparaissent alors à gauche.',
-        glyph: 'tap',
-        hint: 'Visez bien le modèle : toucher le vide annule la sélection.',
-        isComplete: (event) => event.kind === 'model-selected' && event.selected,
+        id: 'tilt',
+        title: 'Tilt the scene',
+        body: 'Drag two fingers together up or down to tilt the scene.',
+        glyph: 'tilt',
+        hint: 'Keep both fingers side by side and move them in the same direction.',
+        isComplete: (event, progress) => isRelease(event) && progress.tiltRad >= MIN_TILT_RAD,
     },
     {
-        id: 'switch-mode',
-        title: 'Passer en Inspection',
-        body: "Le mode Inspection sert à analyser un modèle : sélectionner ses pièces, les masquer, éclater la vue.",
-        glyph: 'ui-tap',
-        spotlight: 'mode',
-        scrim: true,
-        hint: "Le bouton de mode se trouve en bas à droite de l'écran.",
-        isComplete: (event) => event.kind === 'mode-changed' && event.mode === 'inspect',
+        id: 'move',
+        title: 'Move the model',
+        body: 'Put a finger on the model and drag it: it follows the surface.',
+        glyph: 'drag',
+        hint: 'Start dragging right away, without pausing on the model.',
+        needsAR: true,
+        isComplete: (event) => event.kind === 'model-moved',
     },
     {
         id: 'pick-part',
-        mode: 'inspect',
-        title: 'Sélectionner une pièce',
-        body: 'Touchez une pièce du modèle pour la mettre en évidence. Touchez le vide pour tout désélectionner.',
+        title: 'Select a part',
+        body: 'Tap a part of the model to select it. Tap empty space to deselect everything.',
         glyph: 'tap',
-        hint: 'Approchez-vous du modèle pour viser une pièce précise.',
+        hint: 'Move closer to the model to aim at a specific part.',
         isComplete: (event) => event.kind === 'part-picked',
     },
     {
         id: 'granularity',
-        mode: 'inspect',
-        title: 'Élargir la sélection',
-        body: "Une pièce sélectionnée fait apparaître un rail au bord gauche. Glissez le curseur vers le haut : la sélection s'étend à l'ensemble qui contient la pièce.",
+        title: 'Expand the selection',
+        body: 'Selecting a part brings up a rail on the left edge. Drag its handle up: the selection grows to the subassembly that contains the part.',
         glyph: 'slide-y',
-        hint: 'Posez le doigt sur le rail, tout à gauche de l\'écran, puis glissez vers le haut.',
+        hint: 'Put your finger on the rail, at the far left of the screen, then drag up.',
         isComplete: (event) => event.kind === 'granularity-changed' && event.level > 0,
     },
     {
-        id: 'hide-part',
-        mode: 'inspect',
-        title: 'Masquer une pièce',
-        body: 'Double-touchez une pièce pour la masquer et découvrir ce qu\'elle recouvre.',
-        glyph: 'double-tap',
-        hint: 'Enchaînez les deux touchers rapidement, au même endroit.',
-        isComplete: (event) => event.kind === 'part-hidden',
+        id: 'explode',
+        title: 'Explode the model',
+        body: 'With a part selected, hold a finger for half a second, then drag up: the parts spread apart. Drag down to reassemble them.',
+        glyph: 'hold-up',
+        hint: 'Wait for the ring under your finger to fill before dragging.',
+        isComplete: (event, progress) => isRelease(event) && progress.explodeDelta >= MIN_EXPLODE_DELTA,
     },
     {
-        id: 'explode',
-        mode: 'inspect',
-        title: 'Éclater la vue',
-        body: "Pincez à deux doigts : le même geste qu'en Édition, mais ici il écarte les pièces les unes des autres.",
-        glyph: 'pinch',
-        hint: 'Écartez les deux doigts progressivement pour doser l\'éclatement.',
-        isComplete: (event, progress) => isRelease(event) && progress.explodeDelta >= MIN_EXPLODE_DELTA,
+        id: 'hide-part',
+        title: 'Hide a part',
+        body: 'Double-tap a part to hide it and see what is behind it. "Show all" at the bottom brings it back.',
+        glyph: 'double-tap',
+        hint: 'Tap twice quickly, in the same spot.',
+        isComplete: (event) => event.kind === 'part-hidden',
     },
 ];

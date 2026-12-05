@@ -6,20 +6,30 @@ import { isDevMode, setupDevMode } from './devMode.js';
 
 import { UIManager } from './ui/uiManager.js';
 import { PerfProbe } from './ui/perf.js';
-import { JoystickWidget } from './ui/joystickWidget.js';
 import { PickHelper } from './scene/picking.js';
-import { SceneRotator } from './scene/sceneRotator.js';
+import { SceneRotator, realToScene } from './scene/sceneRotator.js';
 import { ShadowSystem } from './scene/shadowSystem.js';
-import { GestureRecognizer } from './input/gestureRecognizer.js';
+import type { ShadowSurfacePose } from './scene/shadowSystem.js';
+import { GestureRecognizer, HOLD_DELAY_MS } from './input/gestureRecognizer.js';
 import { ModeManager } from './modes/modeManager.js';
-import { EditMode } from './modes/editMode.js';
-import { InspectMode } from './modes/inspectMode.js';
+import { SceneMode } from './modes/sceneMode.js';
+import { SelectionMode } from './modes/selectionMode.js';
+import { MeasureMode } from './modes/measureMode.js';
+import { ViewController } from './scene/viewController.js';
+import { MeasureTool } from './scene/measureTool.js';
+import { ExplodeController, MAX_EXPLODE_FACTOR } from './scene/explodeController.js';
+import { HiddenParts } from './scene/hiddenParts.js';
 import { SpatialMappingOverlay } from './ui/spatialMappingOverlay.js';
-import { ModeHistoryManager } from './history/historyManager.js';
+import { HistoryStack } from './history/historyManager.js';
 import { TutorialEventBus } from './tutorial/tutorialEvents.js';
 import { TutorialManager } from './tutorial/tutorialManager.js';
 import { PlacementOverlay } from './ui/placementOverlay.js';
 import { HierarchySlider } from './ui/hierarchySlider.js';
+import { HintToast } from './ui/hintToast.js';
+import { ExplodeGauge } from './ui/explodeGauge.js';
+import { TrashZone } from './ui/trashZone.js';
+import { MeasureOverlay } from './ui/measureOverlay.js';
+import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
 
 const modules = import.meta.glob('../assets/*.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 const modelUrls: Record<string, string> = {};
@@ -29,10 +39,17 @@ for (const path in modules) {
 }
 const availableModels = Object.keys(modelUrls);
 
-/** Physical (rig-independent) pose stored on a model's userData. */
+/**
+ * On the preview, `physical*` is the real-world hit-test pose. On a placed
+ * model it is the model's scene pose at unit rig scale (equal to the real
+ * pose only if the scene was unrotated at placement), and `surface*` keeps
+ * the real surface it was placed on, for its shadow receiver.
+ */
 interface PhysicalPose {
     physicalPosition?: THREE.Vector3;
     physicalRotation?: THREE.Quaternion;
+    surfacePosition?: THREE.Vector3;
+    surfaceRotation?: THREE.Quaternion;
 }
 
 const currentScaleMatrix = new THREE.Matrix4().makeScale(1, 1, 1);
@@ -67,6 +84,12 @@ let gestureRecognizer: GestureRecognizer;
 let modeManager: ModeManager;
 let tutorial: TutorialManager;
 let placementOverlay: PlacementOverlay;
+let hintToast: HintToast;
+let explodeGauge: ExplodeGauge;
+let trashZone: TrashZone;
+let measureOverlay: MeasureOverlay;
+/** Previous animation-loop timestamp, to advance the fades. */
+let lastFrameTime: number | null = null;
 
 /**
  * The tutorial observes the app through this bus. Emitting is the app's only
@@ -74,11 +97,35 @@ let placementOverlay: PlacementOverlay;
  * validated by the effect the user actually saw in the scene.
  */
 const tutorialEvents = new TutorialEventBus();
-let editMode: EditMode;
-let inspectMode: InspectMode;
+let sceneMode: SceneMode;
+let selectionMode: SelectionMode;
+let measureMode: MeasureMode;
+let measureTool: MeasureTool;
+let view: ViewController;
+let explodeController: ExplodeController;
+let hiddenParts: HiddenParts;
 let spatialMappingOverlay: SpatialMappingOverlay;
-let historyManager: ModeHistoryManager;
-let rotateStartAngle = 0;
+let historyManager: HistoryStack;
+
+/** The model being dragged, and where the drag started (see beginMove). */
+interface MoveState {
+    model: THREE.Object3D;
+    /** Scene-space point of the support plane under the finger at the start. */
+    startPoint: THREE.Vector3 | null;
+    startPhysical: THREE.Vector3;
+    startSurface: THREE.Vector3;
+}
+let move: MoveState | null = null;
+
+/**
+ * ?placementDebug=1 shows the hit-test pose and each placed model's bounding
+ * box and origin, to tell on device a model sunk by its origin from a
+ * misestimated plane. Off by default.
+ */
+const placementDebug = new URLSearchParams(window.location.search).get('placementDebug') === '1';
+let debugHitAxes: THREE.AxesHelper | null = null;
+/** Per placed model: a frame tracking its matrixWorld (holding its local box) and its origin axes. */
+const debugModelHelpers = new Map<THREE.Object3D, { frame: THREE.Group; axes: THREE.AxesHelper }>();
 
 init();
 
@@ -93,6 +140,12 @@ function init(): void {
     
     xrRig = new THREE.Group();
     scene.add(xrRig);
+
+    if (placementDebug) {
+        debugHitAxes = new THREE.AxesHelper(0.05);
+        debugHitAxes.visible = false;
+        scene.add(debugHitAxes);
+    }
 
     camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
     xrRig.add(camera);
@@ -133,21 +186,43 @@ function init(): void {
     perf = new PerfProbe({ visible: false });
     perf.mount(document.body);
 
-    historyManager = new ModeHistoryManager('edit', (canUndo, canRedo) => {
-        uiManager?.updateHistoryState(canUndo, canRedo);
+    historyManager = new HistoryStack(50, () => {
+        uiManager?.updateHistoryState(historyManager.canUndo, historyManager.canRedo);
     });
 
     uiManager = new UIManager(
         {
-            onModeToggle: () => modeManager.toggle(),
-            onModelSelect: (modelName) => loadModel(modelName),
-            onDelete: () => deleteSelectedModel(),
-            onReset: () => resetSelectedModel(),
+            onModelSelect: (modelName) => {
+                loadModel(modelName);
+                if (!isDevMode) {
+                    hintToast.show('model-armed', 'Aim at a detected flat surface and tap the screen to place the model.');
+                }
+            },
+            onReset: () => resetScene(),
             onInvertSelection: () => invertSelection(),
+            onShowAll: () => hiddenParts.showAll(true),
+            onCloseSelection: () => {
+                clearSelection();
+                hintToast.show('view-gestures', 'Pinch or spread two fingers to adjust scene size, twist to rotate, or drag up or down to tilt.');
+            },
+            onMeasure: () => modeManager.setMode('measure'),
+            onMeasureAddPoint: () => {
+                if (measureTool.addPoint()) {
+                    navigator.vibrate?.(10);
+                    if (measureTool.nextEnd === 'new') {
+                        hintToast.show('measure-complete', 'Tap "Done" to go back (the ruler stays in the room), or + to start a new ruler.');
+                    }
+                }
+            },
+            onMeasureDone: () => modeManager.setMode('scene'),
+            onExit: () => void renderer.xr.getSession()?.end(),
             onUndo: () => historyManager.undo(),
             onRedo: () => historyManager.redo(),
             onPerfToggle: (showPerf) => perf.setVisible(showPerf),
-            onHelp: () => tutorial.toggleCheatSheet(),
+            onHelp: () => {
+                hintToast.hide();
+                tutorial.toggleCheatSheet();
+            },
         },
         availableModels,
         isDevMode  // ← active les boutons debug (perf, picking colors) en dev uniquement
@@ -155,30 +230,38 @@ function init(): void {
 
     uiManager.attach(document.body);
     placementOverlay.attach(document.body);
-    historyManager.notifyActiveState();
+    hintToast = new HintToast(
+        () => tutorial?.isActive || !spatialMappingOverlay?.isComplete,
+        () => uiManager.getSpotlightRect('help'),
+    );
+    hintToast.attach(document.body);
+    uiManager.updateHistoryState(false, false);
     sceneRotator = new SceneRotator();
 
-    const joystick = new JoystickWidget((strength) => {
-        const maxSpeed = 0.06;
-        const deltaRad = strength * maxSpeed;
+    explodeGauge = new ExplodeGauge(HOLD_DELAY_MS);
+    explodeGauge.attach(document.body);
+    trashZone = new TrashZone();
+    trashZone.attach(document.body);
+    measureOverlay = new MeasureOverlay();
+    measureOverlay.attach(document.body);
 
-        sceneRotator.rotateAroundCenter(xrRig, placedModels, deltaRad);
-
-        // With nothing placed the rotation is a no-op, so it must not count
-        // towards the tutorial's rotation step either.
-        if (placedModels.length > 0) {
-            tutorialEvents.emit({ kind: 'scene-rotated', deltaRad });
-        }
+    measureTool = new MeasureTool(xrRig, {
+        probeModel: () => modelPointAtCenter(),
+        sceneToReal: (point) => sceneToReal(point),
+        onAction: (action) => {
+            historyManager.push(action);
+        },
     });
-    joystick.attach(document.body);
+    measureTool.attach(document.body);
 
     // The tour waits for mapping: its first step places a model, which needs a
     // surface, and its cards would otherwise stack under the scan overlay.
     spatialMappingOverlay = new SpatialMappingOverlay(() => {
         if (!isDevMode) {
-            modeManager.setMode('edit');
-            editMode.arm();
-            tutorial.offerOnFirstRun();
+            sceneMode.arm();
+            if (!tutorial.offerOnFirstRun()) {
+                hintToast.show('model-armed', 'Aim at a detected flat surface and tap the screen to place the model.');
+            }
         } else {
             if (devModel) {
                 devModel.visible = true;
@@ -192,93 +275,173 @@ function init(): void {
     }, isDevMode);
     spatialMappingOverlay.attach(document.body);
 
-    editMode = new EditMode({
-        joystick,
+    // Yaw of the current two-finger gesture, so the tutorial gets deltas.
+    let gestureYaw = 0;
+    let gestureTilt = 0;
+
+    view = new ViewController({
+        onRigScale: (scale) => {
+            updateRigScale(scale);
+            const perceived = 1 / scale;
+            tutorialEvents.emit({ kind: 'scale-changed', perceived });
+            if ((placedModels.length > 0 || isDevMode) && Math.abs(perceived - 1) > 0.1) {
+                hintToast.markSeen('view-gestures');
+            }
+        },
+        beginSceneRotation: () => {
+            gestureYaw = 0;
+            gestureTilt = 0;
+            sceneRotator.beginGesture(xrRig, placedModels, camera);
+        },
+        rotateScene: (yaw, tilt) => {
+            sceneRotator.applyGesture(xrRig, placedModels, yaw, tilt);
+
+            // With nothing placed the rotation is a no-op, so it must not count
+            // towards the tutorial's rotation steps either.
+            const yawDelta = yaw - gestureYaw;
+            const tiltDelta = tilt - gestureTilt;
+            gestureYaw = yaw;
+            gestureTilt = tilt;
+            if (placedModels.length === 0) return;
+            if (yawDelta !== 0) {
+                tutorialEvents.emit({ kind: 'scene-rotated', deltaRad: yawDelta });
+                hintToast.markSeen('view-gestures');
+            }
+            if (tiltDelta !== 0) {
+                tutorialEvents.emit({ kind: 'scene-tilted', deltaRad: tiltDelta });
+                hintToast.markSeen('view-gestures');
+            }
+        },
+        getSceneTransform: () => sceneRotator.getTransform(),
+        setSceneTransform: (transform) => {
+            sceneRotator.setTransform(transform, xrRig);
+        },
+        onAction: (action) => {
+            historyManager.push(action);
+        },
+    });
+
+    explodeController = new ExplodeController({
+        onLiftChange: (model) => {
+            syncModelPosition(model);
+        },
+        onFactorChange: (_model, factor) => {
+            tutorialEvents.emit({ kind: 'explode-changed', factor });
+        },
+        onAction: (action) => {
+            historyManager.push(action);
+        },
+    });
+
+    hiddenParts = new HiddenParts({
+        onChange: (count) => {
+            uiManager.setHiddenCount(count);
+        },
+        onAction: (action) => {
+            historyManager.push(action);
+        },
+    });
+
+    const pickMesh = (inputSource?: XRInputSource) => pickHelper.pickXR(inputSource, renderer, scene, perf);
+
+    sceneMode = new SceneMode({
+        view,
         placeModel: () => {
             if (!spatialMappingOverlay.isComplete) {
                 return false;
             }
-            if (previewModel?.visible && loadedModel && previewModel.userData.placementAllowed !== false) {                
+            if (previewModel?.visible && loadedModel && previewModel.userData.placementAllowed !== false) {
                 placeModel();
                 tutorialEvents.emit({ kind: 'model-placed' });
+                hintToast.markSeen('model-armed');
+                hintToast.show('after-place', 'Tap a part to enter selection mode, or drag a finger on a model to move it on the surface.');
                 return true;
             }
+            hintToast.show('place-no-surface', 'Aim at a detected flat surface and tap the screen to place the model.', 2);
             return false;
         },
-        onRigScale: (scale) => {
-            updateRigScale(scale);
-            tutorialEvents.emit({ kind: 'scale-changed', perceived: 1 / scale });
+        pickMesh,
+        selectPiece: (mesh) => {
+            togglePiece(mesh);
         },
-        pickModel: (inputSource) => {
-            const mesh = pickHelper.pickXR(inputSource, renderer, scene, perf);
-            return mesh ? findRootPlacedModel(mesh) : null;
+        hideJustDeselected: (mesh) => {
+            if (!justDeselected.includes(mesh)) return false;
+            hidePiece(mesh);
+            return true;
         },
-        highlightModel: (model) => {
-            pickHelper.highlightModel(model);
+        modelAt: (x, y) => movableModelAt(x, y),
+        beginMove: (model, x, y) => {
+            beginMove(model, x, y);
         },
-        unhighlightModel: (model) => {
-            pickHelper.unhighlightModel(model);
+        updateMove: (x, y) => {
+            updateMove(x, y);
         },
-        onSelectionChange: (model) => {
-            uiManager.setModelActionsVisible(model !== null);
-            tutorialEvents.emit({ kind: 'model-selected', selected: model !== null });
+        endMove: (x, y) => {
+            endMove(x, y);
         },
-        onAction: (action) => {
-            historyManager.push('edit', action);
+    });
+
+    selectionMode = new SelectionMode({
+        view,
+        pickMesh,
+        togglePiece: (mesh) => {
+            togglePiece(mesh);
         },
-        onRotateStart: () => {
-            rotateStartAngle = sceneRotator.getAngle();
+        hidePiece: (mesh) => {
+            hidePiece(mesh);
         },
-        onRotateEnd: () => {
-            const start = rotateStartAngle;
-            const end = sceneRotator.getAngle();
-            if (Math.abs(end - start) > 0.01) {
-                historyManager.push('edit', {
-                    description: 'Rotation scène',
-                    undo: () => {
-                        sceneRotator.setAngle(start, xrRig, placedModels);
-                    },
-                    redo: () => {
-                        sceneRotator.setAngle(end, xrRig, placedModels);
-                    },
-                });
+        showHoldPending: (x, y) => {
+            explodeGauge.showPending(x, y);
+        },
+        hideHoldFeedback: () => {
+            explodeGauge.hide();
+        },
+        beginExplode: (x, y) => {
+            beginExplode(x, y);
+        },
+        updateExplode: (dy) => {
+            updateExplode(dy);
+        },
+        endExplode: () => {
+            const exploded = explodeModels.some((model) => explodeController.getFactor(model) > 0.1);
+            explodeController.endGesture();
+            explodeGauge.hide();
+            if (exploded) {
+                hintToast.show('selection-hide', 'Double-tap a part to temporarily hide it and see inside.');
             }
         },
-    });
-
-    inspectMode = new InspectMode({
-        pickHelper,
-        pickMesh: (inputSource) => pickHelper.pickXR(inputSource, renderer, scene, perf),
-        onExplode: (factor) => {
-            explode(factor);
-            tutorialEvents.emit({ kind: 'explode-changed', factor });
-        },
-        showGranularity: (chain) => {
-            hierarchySlider.setHierarchy(chain);
-        },
-        hideGranularity: () => {
-            hierarchySlider.hide();
-        },
-        onPartPicked: () => {
-            tutorialEvents.emit({ kind: 'part-picked' });
-        },
-        onPartHidden: () => {
-            tutorialEvents.emit({ kind: 'part-hidden' });
-        },
-        onAction: (action) => {
-            historyManager.push('inspect', action);
+        onInvalidDrag: () => {
+            hintToast.show(
+                'selection-drag-trap',
+                'Hold for ½ s, then drag up to separate parts — or tap empty space to deselect all and move the model.',
+                2,
+            );
         },
     });
 
-    modeManager = new ModeManager(editMode, inspectMode, (mode) => {
+    measureMode = new MeasureMode({
+        view,
+        onEnter: () => {
+            measureTool.setActive(true);
+            measureOverlay.setVisible(true);
+            hintToast.show('measure-hint', 'Aim the crosshair at a part or a surface and tap + for each end.');
+        },
+        onExit: () => {
+            measureTool.setActive(false);
+            measureOverlay.setVisible(false);
+            uiManager.setMeasureCanAdd(false);
+        },
+        onScreenTap: () => {
+            hintToast.show('measure-tap-trap', 'Aim the crosshair at a part or a surface and tap + in the toolbar for each end.', 2);
+        },
+    });
+
+    modeManager = new ModeManager(sceneMode, selectionMode, measureMode, (mode) => {
         uiManager.setMode(mode);
-        historyManager.setMode(mode);
-        placementOverlay.setMode(mode);
-        if (mode === 'inspect' && previewModel) {
+        if (mode === 'selection' && previewModel) {
             previewModel.visible = false;
             placementOverlay.hideReticle();
         }
-        tutorialEvents.emit({ kind: 'mode-changed', mode });
     });
 
     gestureRecognizer = new GestureRecognizer(modeManager, (gesture) => {
@@ -293,35 +456,47 @@ function init(): void {
         resetScene: () => {
             resetSceneState();
         },
+        onDismiss: () => {
+            if (!isDevMode && sceneMode.isArmed && placedModels.length === 0) {
+                hintToast.show('model-armed', 'Aim at a detected flat surface and tap the screen to place the model.');
+            }
+        },
         isDevMode,
     });
     tutorial.attach(document.body);
 
     if (isDevMode) {
         devTick = setupDevMode(scene, camera, renderer, uiManager, spatialMappingOverlay);
-        // No AR hit-testing in dev mode, so placement is useless: inspecting
-        // (picking, explode) is the relevant default.
-        modeManager.setMode('inspect');
     } else {
         const arButtonOptions = {
             requiredFeatures: ['hit-test'],
             optionalFeatures: ['dom-overlay'],
             domOverlay: { root: document.body },
         };
-        document.body.appendChild(ARButton.createButton(renderer, arButtonOptions));
+        const button = ARButton.createButton(renderer, arButtonOptions);
+        document.body.appendChild(button);
 
         renderer.xr.addEventListener('sessionstart', () => {
+            // Its "STOP AR" sits bottom centre, where the toolbar goes; the
+            // Quit icon in the top-left corner replaces it in session.
+            button.style.visibility = 'hidden';
             uiManager.toggleVisibility(true);
             spatialMappingOverlay.start();
             placementOverlay.setVisible(true);
-            placementOverlay.setMode(modeManager.currentName);
+            measureTool.setVisible(true);
         });
         renderer.xr.addEventListener('sessionend', () => {
+            button.style.visibility = '';
             uiManager.toggleVisibility(false);
             perf.setVisible(false);
             tutorial.stop();
             spatialMappingOverlay.hide();
             placementOverlay.setVisible(false);
+            hintToast.hide();
+            explodeGauge.hide();
+            measureTool.setVisible(false);
+            clearSelection();
+            modeManager.setMode('scene');
         });
     }
 
@@ -352,20 +527,12 @@ function loadModel(modelName: string): void {
     const loader = new GLTFLoader();
     loader.load(url, (gltf) => {
         loadedModel = gltf.scene;
+        groundModel(loadedModel);
+        buildAssemblyTree(loadedModel, gltf.parser.associations);
 
         const box = new THREE.Box3().setFromObject(loadedModel);
         const size = new THREE.Vector3();
         box.getSize(size);
-
-        // Re-pivot so the model rests on its origin: bottom of the bounding
-        // box at y = 0, centered in x/z. Shifting the direct children keeps the
-        // root free for the placement pose, and adds no level to the hierarchy.
-        const pivot = new THREE.Vector3();
-        box.getCenter(pivot);
-        pivot.y = box.min.y;
-        for (const child of loadedModel.children) {
-            child.position.sub(pivot);
-        }
         const maxDim = Math.max(size.x, size.y, size.z);
         const targetSize = 0.3; // 30 cm
         const scale = maxDim > 0 ? targetSize / maxDim : 1;
@@ -389,6 +556,7 @@ function loadModel(modelName: string): void {
                 shadowSystem.unregisterModel(devModel);
                 scene.remove(devModel);
                 pickHelper.removeModel(devModel);
+                removePlacementDebug(devModel);
             }
             devModel = loadedModel.clone();
             devModel.applyMatrix4(currentScaleMatrix);
@@ -402,6 +570,7 @@ function loadModel(modelName: string): void {
 
             scene.add(devModel);
             pickHelper.registerModel(devModel);
+            addPlacementDebug(devModel);
 
             // Desktop dev mode has no WebXR hit-test. Use the horizontal grid
             // at y = 0 as the physical support surface so shadows are testable.
@@ -410,14 +579,118 @@ function loadModel(modelName: string): void {
                 quaternion: new THREE.Quaternion(),
             });
         } else {
-            // Selecting a model in the carousel arms placement: the next tap
-            // in Edit mode will place it once mapping is complete.
+            // Choosing a model in the picker arms placement: the next tap
+            // places it once mapping is complete.
             if (spatialMappingOverlay.isComplete) {
-                modeManager.setMode('edit');
-                editMode.arm();
+                clearSelection();
+                sceneMode.arm();
             }
         }
     });
+}
+
+/**
+ * Re-anchors a freshly loaded glTF so its origin sits at the bottom centre of
+ * its bounding box. Placement poses the origin on the hit-test point, and CAD
+ * exports are usually centred on theirs, which sank half the model into the
+ * floor. Only the root's direct children move: no geometry is touched, and no
+ * extra node is added (it would show up as a level in the granularity slider).
+ */
+function groundModel(root: THREE.Object3D): void {
+    const box = localBoundingBox(root);
+    if (box.isEmpty()) return;
+
+    const center = box.getCenter(new THREE.Vector3());
+    const offset = new THREE.Vector3(-center.x, -box.min.y, -center.z);
+    for (const child of root.children) {
+        child.position.add(offset);
+    }
+    root.updateMatrixWorld(true);
+}
+
+/**
+ * Bounding box of `root`'s content in `root`'s own frame. The root transform
+ * is cleared while measuring, so a pose or a CAD unit scale on it cannot skew
+ * the box; `root` must be unparented or a child of the scene. Precise (per
+ * vertex): the fast box inflates under rotated parts and would leave the model
+ * floating.
+ */
+function localBoundingBox(root: THREE.Object3D): THREE.Box3 {
+    const position = root.position.clone();
+    const quaternion = root.quaternion.clone();
+    const scale = root.scale.clone();
+
+    root.position.set(0, 0, 0);
+    root.quaternion.identity();
+    root.scale.set(1, 1, 1);
+    root.updateMatrixWorld(true);
+
+    const box = new THREE.Box3().setFromObject(root, true);
+
+    root.position.copy(position);
+    root.quaternion.copy(quaternion);
+    root.scale.copy(scale);
+    root.updateMatrixWorld(true);
+
+    return box;
+}
+
+/** Debug only: draws `model`'s local box and its origin (the placement point). */
+function addPlacementDebug(model: THREE.Object3D): void {
+    if (!placementDebug) return;
+
+    // The frame replays the model's matrixWorld, so the box turns and scales
+    // with it; the axes stay 5 cm whatever the model's own scale.
+    const frame = new THREE.Group();
+    frame.matrixAutoUpdate = false;
+    frame.add(new THREE.Box3Helper(localBoundingBox(model)));
+    const axes = new THREE.AxesHelper(0.05);
+
+    scene.add(frame, axes);
+    debugModelHelpers.set(model, { frame, axes });
+}
+
+function removePlacementDebug(model: THREE.Object3D): void {
+    const helpers = debugModelHelpers.get(model);
+    if (!helpers) return;
+
+    scene.remove(helpers.frame, helpers.axes);
+    (helpers.frame.children[0] as THREE.Box3Helper).dispose();
+    helpers.axes.dispose();
+    debugModelHelpers.delete(model);
+}
+
+/** Debug only: follows placed models (hidden while deleted / undone). */
+function updatePlacementDebug(): void {
+    for (const [model, { frame, axes }] of debugModelHelpers) {
+        const shown = model.parent !== null;
+        frame.visible = shown;
+        axes.visible = shown;
+        if (!shown) continue;
+
+        model.updateWorldMatrix(true, false);
+        frame.matrix.copy(model.matrixWorld);
+        frame.matrixWorldNeedsUpdate = true;
+        axes.position.copy(model.position);
+        axes.quaternion.copy(model.quaternion);
+    }
+}
+
+/** Debug only: the raw hit-test pose, armed or not, in the same frame as the preview. */
+function showDebugHitPose(pose: XRPose | undefined): void {
+    if (!debugHitAxes) return;
+
+    debugHitAxes.visible = pose !== undefined;
+    if (!pose) return;
+
+    const { position, orientation } = pose.transform;
+    realToScene(
+        xrRig,
+        new THREE.Vector3(position.x, position.y, position.z),
+        new THREE.Quaternion(orientation.x, orientation.y, orientation.z, orientation.w),
+        debugHitAxes.position,
+        debugHitAxes.quaternion,
+    );
 }
 
 /**
@@ -432,44 +705,40 @@ function onSelect(inputSource?: XRInputSource): void {
 
 /**
  * Updates the scale of the camera rig and adjusts placed models' positions
- * to keep them anchored to their physical positions.
+ * to keep them anchored to their physical positions. Real-world anchors
+ * (reticle, preview, shadow receivers) follow on the next frame. The
+ * selection survives: zooming is a view gesture, available in every state.
  */
 function updateRigScale(newScale: number): void {
     rigScale = newScale;
-    
+
     if (xrRig) {
         xrRig.scale.set(rigScale, rigScale, rigScale);
     }
-    
-    // Update all placed models' positions to remain anchored physically
+
     for (const model of placedModels) {
-        const { physicalPosition } = model.userData as PhysicalPose;
-        if (physicalPosition) {
-            model.position.copy(physicalPosition).multiplyScalar(rigScale);
-            shadowSystem.updateSurface(model, {
-                position: model.position,
-                quaternion: model.quaternion,
-            });
-        }
+        syncModelPosition(model);
     }
 
-    // Update preview model position
-    const previewPose = previewModel?.userData as PhysicalPose | undefined;
-    if (previewModel && previewPose?.physicalPosition) {
-        previewModel.position.copy(previewPose.physicalPosition).multiplyScalar(rigScale);
-    }
+    // The rig offset is in scaled units, so it follows the new scale.
+    sceneRotator.refresh(xrRig);
+}
 
-    // Since the scale changes the positions, we need to update the center of rotation
-    sceneRotator.refresh(xrRig, placedModels);
-
-    // Clear picking selection to prevent offset/scale mismatch while dragging
-    if (pickHelper) {
-        pickHelper.clearSelection();
-        if (pickHelper) {
-        pickHelper.clearSelection();
-        hierarchySlider.hide();
+/**
+ * Puts a model root where its pose says: its unit-scale placement pose
+ * (`physicalPosition`, or the dev model's original position) times the rig
+ * scale, plus the exploded view's lift.
+ */
+function syncModelPosition(model: THREE.Object3D): void {
+    const { physicalPosition } = model.userData as PhysicalPose;
+    if (physicalPosition) {
+        model.position.copy(physicalPosition).multiplyScalar(rigScale);
+    } else if (model.userData.originalPosition) {
+        model.position.copy(model.userData.originalPosition as THREE.Vector3);
+    } else {
+        return;
     }
-    }
+    model.position.add(explodeController.liftOffset(model, new THREE.Vector3()));
 }
 
 /**
@@ -480,49 +749,33 @@ function placeModel(): void {
 
     const model = loadedModel.clone();
     previewModel.matrix.decompose(model.position, model.quaternion, model.scale);
-    
+
+    // The preview already sits at the hit-test pose mapped into the (possibly
+    // rotated) scene: keep that scene pose, so the model lands under the
+    // reticle and then turns with the rest of the scene.
     const previewPose = previewModel.userData as PhysicalPose;
     if (previewPose.physicalPosition && previewPose.physicalRotation) {
-        model.userData.physicalPosition = previewPose.physicalPosition.clone();
-        model.userData.physicalRotation = previewPose.physicalRotation.clone();
+        model.userData.physicalPosition = model.position.clone().divideScalar(rigScale);
+        model.userData.physicalRotation = model.quaternion.clone();
+        model.userData.surfacePosition = previewPose.physicalPosition.clone();
+        model.userData.surfaceRotation = previewPose.physicalRotation.clone();
     }
-
-    // Save original scale (including auto-fit scale) for the Reset action
-    model.userData.originalModelScale = model.scale.clone();
 
     scene.add(model);
     placedModels.push(model);
     pickHelper.registerModel(model);
+    addPlacementDebug(model);
 
-    // The model root already carries the hit-test pose, so the invisible
-    // receiver is aligned with the exact real surface used for placement.
-    shadowSystem.registerModel(model, {
-        position: model.position,
-        quaternion: model.quaternion,
-    });
+    // The invisible receiver lies on the exact real surface used for placement.
+    shadowSystem.registerModel(model, shadowSurfacePose(model));
 
-    sceneRotator.refresh(xrRig, placedModels);
-
-    historyManager.push('edit', {
-        description: 'Placer modèle',
+    historyManager.push({
+        description: 'Place model',
         undo: () => {
-            if (editMode.selectedModel === model) {
-                editMode.clearSelection();
-                pickHelper.clearSelection();
-            }
-            pickHelper.removeModel(model);
-            scene.remove(model);
-            const idx = placedModels.indexOf(model);
-            if (idx !== -1) {
-                placedModels.splice(idx, 1);
-            }
-            sceneRotator.refresh(xrRig, placedModels);
+            removeModel(model);
         },
         redo: () => {
-            scene.add(model);
-            placedModels.push(model);
-            pickHelper.registerModel(model);
-            sceneRotator.refresh(xrRig, placedModels);
+            restoreModel(model, placedModels.length);
         },
     });
 }
@@ -541,296 +794,487 @@ function findRootPlacedModel(object: THREE.Object3D): THREE.Object3D | null {
     return null;
 }
 
-/**
- * Deletes the model currently selected in Edit mode from the scene.
- */
-function deleteSelectedModel(): void {
-    const model = editMode.selectedModel;
-    if (!model) return;
-
-    const index = placedModels.indexOf(model);
-    const wasDevModel = (model === devModel);
-
-    // Unhighlights the model and hides the Delete/Reset buttons.
-    editMode.clearSelection();
-    pickHelper.clearSelection();
-
+/** Takes a model out of the scene (delete, or undoing its placement). */
+function removeModel(model: THREE.Object3D): void {
     pickHelper.removeModel(model);
     shadowSystem.unregisterModel(model);
     scene.remove(model);
 
+    const index = placedModels.indexOf(model);
     if (index !== -1) {
         placedModels.splice(index, 1);
     }
     if (model === devModel) {
         devModel = null;
     }
+    syncState();
+}
 
-    sceneRotator.refresh(xrRig, placedModels);
+/** Puts a removed model back, at its former place in the list. */
+function restoreModel(model: THREE.Object3D, index: number): void {
+    scene.add(model);
+    placedModels.splice(Math.min(index, placedModels.length), 0, model);
+    pickHelper.registerModel(model);
+    shadowSystem.registerModel(model, shadowSurfacePose(model));
+}
 
-    historyManager.push('edit', {
-        description: 'Supprimer modèle',
+/** Deletes a placed model (dropped on the trash), as one undoable step. */
+function deleteModel(model: THREE.Object3D): void {
+    const index = placedModels.indexOf(model);
+    if (index === -1) return;
+
+    removeModel(model);
+    tutorialEvents.emit({ kind: 'model-deleted' });
+    hintToast.show('undo-delete', 'Model deleted — tap the top-right arrow to undo.', 2);
+
+    historyManager.push({
+        description: 'Delete model',
         undo: () => {
-            scene.add(model);
-            if (index >= 0 && index <= placedModels.length) {
-                placedModels.splice(index, 0, model);
-            } else {
-                placedModels.push(model);
-            }
-            if (wasDevModel) {
-                devModel = model;
-            }
-            pickHelper.registerModel(model);
-            sceneRotator.refresh(xrRig, placedModels);
-            editMode.selectModel(model);
+            restoreModel(model, index);
         },
         redo: () => {
-            if (editMode.selectedModel === model) {
-                editMode.clearSelection();
-                pickHelper.clearSelection();
-            }
-            pickHelper.removeModel(model);
-            scene.remove(model);
-            const idx = placedModels.indexOf(model);
-            if (idx !== -1) {
-                placedModels.splice(idx, 1);
-            }
-            if (model === devModel) {
-                devModel = null;
-            }
-            sceneRotator.refresh(xrRig, placedModels);
+            removeModel(model);
         },
     });
 }
 
+// -----------------------------------------------------------------------------
+// Selection: the state follows it
+// -----------------------------------------------------------------------------
+
 /**
- * Executes the actual reset of transforms and inspect state on a model.
+ * Scene when nothing is selected, Selection otherwise. Measure survives an
+ * empty selection (undoing a placement lands here too); only a selection
+ * ends it.
  */
-function doResetModel(model: THREE.Object3D): void {
-    // Drop Inspect-side state first: piece selection, hidden pieces, and the
-    // committed explode factor (positions are restored below).
+function syncState(): void {
+    const selecting = pickHelper.selectedMeshes.length > 0;
+    if (!selecting) {
+        hierarchySlider.hide();
+        pickHelper.clearContextDimming();
+        if (modeManager.currentName === 'measure') return;
+    }
+    modeManager.setMode(selecting ? 'selection' : 'scene');
+}
+
+/** The piece the last tap dropped from the selection, for a double tap on it. */
+let justDeselected: THREE.Mesh[] = [];
+
+/**
+ * Toggles the tapped piece in the selection (a new piece also opens the
+ * granularity slider on its ancestor chain); a tap on empty space (null)
+ * clears the selection.
+ */
+function togglePiece(mesh: THREE.Mesh | null): void {
+    const hadSelection = pickHelper.selectedMeshes.length > 0;
+    justDeselected = [];
+    if (mesh) {
+        const isNewSelection = !pickHelper.selectedMeshes.includes(mesh);
+        if (!isNewSelection) {
+            const piece = pieceOf(mesh);
+            justDeselected = piece ? pieceMeshes(piece) : [mesh];
+        }
+        pickHelper.handleMeshSelection(mesh);
+        if (isNewSelection) {
+            const chain = pickHelper.getSelectableAncestorChain(mesh);
+            hierarchySlider.setHierarchy(chain);
+            const shown = chain.length >= 2
+                ? hintToast.show('selection-tools', 'Drag on the left vertical rail to expand selection, or hold for ½ s and drag up to separate parts.')
+                : hintToast.show('selection-explode', 'Hold for ½ s, then drag up to separate parts, down to reassemble them.');
+            if (!shown && hadSelection) {
+                hintToast.show('selection-hide', 'Double-tap a part to temporarily hide it and see inside.');
+            }
+        }
+        tutorialEvents.emit({ kind: 'part-picked' });
+    } else {
+        pickHelper.clearSelection();
+        if (hadSelection) {
+            hintToast.show('view-gestures', 'Pinch or spread two fingers to adjust scene size, twist to rotate, or drag up or down to tilt.');
+        }
+    }
+    syncState();
+}
+
+function clearSelection(): void {
     pickHelper.clearSelection();
-    inspectMode.showAllHidden(false);
-    inspectMode.resetExplodeState();
-
-    // Reset camera rig rotation and perceived scale to their default values.
-    sceneRotator.reset(xrRig);
-    updateRigScale(1.0);
-    editMode.resetScaleState();
-
-    // Restore every part's original local transform (saved at registration).
-    model.traverse((child) => {
-        if (!(child instanceof THREE.Mesh)) return;
-        if (child.userData.originalPosition) {
-            child.position.copy(child.userData.originalPosition as THREE.Vector3);
-        }
-        if (child.userData.originalQuaternion) {
-            child.quaternion.copy(child.userData.originalQuaternion as THREE.Quaternion);
-        }
-        if (child.userData.originalScale) {
-            child.scale.copy(child.userData.originalScale as THREE.Vector3);
-        }
-    });
-
-    // Restore the model's own pose and scale.
-    if (model === devModel) {
-        if (model.userData.originalPosition) {
-            model.position.copy(model.userData.originalPosition as THREE.Vector3);
-        }
-        if (model.userData.originalQuaternion) {
-            model.quaternion.copy(model.userData.originalQuaternion as THREE.Quaternion);
-        }
-    } else {
-        const pose = model.userData as PhysicalPose;
-        if (pose.physicalPosition && pose.physicalRotation) {
-            model.position.copy(pose.physicalPosition);
-            model.quaternion.copy(pose.physicalRotation);
-        }
-    }
-    if (model.userData.originalModelScale) {
-        model.scale.copy(model.userData.originalModelScale as THREE.Vector3);
-    }
-
-    if (model === devModel) {
-        shadowSystem.updateSurface(model, {
-            position: new THREE.Vector3(model.position.x, 0, model.position.z),
-            quaternion: new THREE.Quaternion(),
-        });
-    } else {
-        shadowSystem.updateSurface(model, {
-            position: model.position,
-            quaternion: model.quaternion,
-        });
-    }
-
-    sceneRotator.refresh(xrRig, placedModels);
+    syncState();
 }
 
 /**
- * Undoes what a tutorial run leaves behind: hidden pieces, an exploded view,
- * a rotated rig and a changed perceived scale.
- *
- * Unlike the Réinitialiser button this needs no selection — the tour never
- * requires one — and it leaves each model's own pose alone.
- */
-function resetSceneState(): void {
-    inspectMode.showAllHidden();
-    inspectMode.resetExplodeState();
-    explode(0);
-
-    sceneRotator.reset(xrRig);
-    updateRigScale(1.0);
-    editMode.resetScaleState();
-    editMode.clearSelection();
-    pickHelper.clearSelection();
-
-    // The tour's actions were recorded as it went; undoing them now would
-    // replay state this reset just wiped.
-    historyManager.clearAll();
-}
-
-/**
- * Inverts the current piece selection in Inspect mode (or globally).
+ * Inverts the piece selection: selects unselected visible meshes, deselects
+ * selected ones.
  */
 function invertSelection(): void {
-    if (modeManager.currentName === 'inspect') {
-        inspectMode.invertSelection();
-    } else {
-        pickHelper.invertSelection();
+    pickHelper.invertSelection();
+    syncState();
+}
+
+/** Hides the double-tapped piece (all its primitives), with a fade. */
+function hidePiece(mesh: THREE.Mesh): void {
+    const piece = pieceOf(mesh);
+    const meshes = piece ? pieceMeshes(piece) : [mesh];
+
+    // The first tap of the double already selected the piece; undo that so
+    // it doesn't come back highlighted when it is shown again.
+    for (const part of meshes) {
+        pickHelper.deselectMesh(part);
     }
+    hiddenParts.hide(meshes);
+    tutorialEvents.emit({ kind: 'part-hidden' });
+    hintToast.markSeen('selection-hide');
+    hintToast.show('undo-hide', 'Tap "Show all" in the toolbar to reveal all hidden parts, or the top-right arrow to undo.', 2);
+    syncState();
+}
+
+// -----------------------------------------------------------------------------
+// Exploded view: hold, then slide up / down
+// -----------------------------------------------------------------------------
+
+/** Share of the screen height a slide covers from assembled to fully exploded. */
+const EXPLODE_SLIDE_FRACTION = 0.4;
+
+let explodeModels: THREE.Object3D[] = [];
+
+/** The models holding the selection, in placement order. */
+function selectionModels(): THREE.Object3D[] {
+    const models = new Set<THREE.Object3D>();
+    for (const mesh of pickHelper.selectedMeshes) {
+        const model = findRootPlacedModel(mesh);
+        if (model) models.add(model);
+    }
+    return [...models];
+}
+
+function beginExplode(x: number, y: number): void {
+    explodeModels = selectionModels();
+    if (explodeModels.length === 0) {
+        explodeGauge.hide();
+        return;
+    }
+
+    explodeController.beginGesture(explodeModels);
+    navigator.vibrate?.(10);
+    explodeGauge.showActive(x, y, explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+}
+
+function updateExplode(dy: number): void {
+    if (explodeModels.length === 0) return;
+
+    const delta = (-dy / (window.innerHeight * EXPLODE_SLIDE_FRACTION)) * MAX_EXPLODE_FACTOR;
+    explodeController.updateGesture(delta);
+    explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+}
+
+// -----------------------------------------------------------------------------
+// Moving a model: one-finger drag along the real surface, trash to delete
+// -----------------------------------------------------------------------------
+
+const raycaster = new THREE.Raycaster();
+
+/** The placed model under a screen point (CSS pixels), if it can be moved. */
+function movableModelAt(x: number, y: number): THREE.Object3D | null {
+    // pickAt takes XR screen axes, whose Y points down (top = -1), not NDC.
+    const axisX = (x / window.innerWidth) * 2 - 1;
+    const axisY = (y / window.innerHeight) * 2 - 1;
+    const mesh = pickHelper.pickAt(axisX, axisY, renderer, scene, perf);
+    const model = mesh ? findRootPlacedModel(mesh) : null;
+    // Only placed models know the real surface they slide on.
+    return model && (model.userData as PhysicalPose).surfacePosition ? model : null;
+}
+
+/** The real surface a model was placed on, as a plane in scene coordinates. */
+function supportPlane(model: THREE.Object3D): THREE.Plane {
+    const { surfacePosition, surfaceRotation } = model.userData as PhysicalPose;
+    const point = new THREE.Vector3();
+    const rotation = new THREE.Quaternion();
+    realToScene(xrRig, surfacePosition!, surfaceRotation!, point, rotation);
+    const normal = new THREE.Vector3(0, 1, 0).applyQuaternion(rotation);
+    return new THREE.Plane().setFromNormalAndCoplanarPoint(normal, point);
+}
+
+/** The camera the screen shows: the AR view in session, the orbit camera in dev mode. */
+function viewCamera(): THREE.Camera {
+    const xrCamera = renderer.xr.isPresenting ? renderer.xr.getCamera() : null;
+    return xrCamera?.cameras[0] ?? camera;
+}
+
+/** Where the ray under a screen point (CSS pixels) meets a scene-space plane. */
+function planePointAt(x: number, y: number, plane: THREE.Plane): THREE.Vector3 | null {
+    const ndc = new THREE.Vector2((x / window.innerWidth) * 2 - 1, 1 - (y / window.innerHeight) * 2);
+    raycaster.setFromCamera(ndc, viewCamera());
+    return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+}
+
+/** Scene point to the real world, through the rig (the inverse of realToScene). */
+function sceneToReal(point: THREE.Vector3): THREE.Vector3 {
+    xrRig.updateMatrix();
+    return point.clone().applyMatrix4(xrRig.matrix.clone().invert());
+}
+
+let movePlane: THREE.Plane | null = null;
+
+// -----------------------------------------------------------------------------
+// Measuring: what the crosshair at the screen centre is on
+// -----------------------------------------------------------------------------
+
+const SCREEN_CENTER = new THREE.Vector2(0, 0);
+/** Dev mode has no hit-test: its grid at y = 0 stands in for the real surface. */
+const DEV_FLOOR = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+/** False if the object or one of its ancestors is hidden (e.g. a hidden piece). */
+function isShown(object: THREE.Object3D): boolean {
+    for (let curr: THREE.Object3D | null = object; curr; curr = curr.parent) {
+        if (!curr.visible) return false;
+    }
+    return true;
 }
 
 /**
- * Resets the model currently selected in Edit mode: reassembles its parts
- * (undoing explode and hidden pieces), restores its
- * original pose and scale, and resets the rig rotation and perceived scale.
+ * Scene point on the visible model piece under the screen centre, if any.
+ * In session, GPU picking names the front-most piece cheaply and the ray only
+ * has to find the exact point on it. Dev mode has no XR camera to pick with,
+ * and a desktop can afford raycasting every model.
  */
-function resetSelectedModel(): void {
-    const model = editMode.selectedModel;
-    if (!model) return;
+function modelPointAtCenter(): THREE.Vector3 | null {
+    const presenting = renderer.xr.isPresenting;
+    let targets: THREE.Object3D[];
+    if (presenting) {
+        const mesh = pickHelper.pickAt(0, 0, renderer, scene, perf);
+        if (!mesh) return null;
+        targets = [mesh];
+    } else {
+        targets = allModels();
+    }
 
-    // Snapshot state before reset
-    const prevModelPos = model.position.clone();
-    const prevModelQuat = model.quaternion.clone();
-    const prevModelScale = model.scale.clone();
+    raycaster.setFromCamera(SCREEN_CENTER, viewCamera());
+    const hit = raycaster.intersectObjects(targets, !presenting).find((h) => isShown(h.object));
+    return hit ? hit.point.clone() : null;
+}
 
-    const meshTransforms = new Map<THREE.Mesh, {
-        position: THREE.Vector3;
-        quaternion: THREE.Quaternion;
-        scale: THREE.Vector3;
-        visible: boolean;
-    }>();
+/** Real-world surface point under the screen centre in dev mode (the grid). */
+function devSurfaceAtCenter(): THREE.Vector3 | null {
+    const point = planePointAt(window.innerWidth / 2, window.innerHeight / 2, DEV_FLOOR);
+    return point ? sceneToReal(point) : null;
+}
 
-    model.traverse((child) => {
-        if (!(child instanceof THREE.Mesh)) return;
-        const mesh = child as THREE.Mesh;
-        meshTransforms.set(mesh, {
-            position: mesh.position.clone(),
-            quaternion: mesh.quaternion.clone(),
-            scale: mesh.scale.clone(),
-            visible: mesh.visible,
-        });
-    });
+function beginMove(model: THREE.Object3D, x: number, y: number): void {
+    const pose = model.userData as PhysicalPose;
+    movePlane = supportPlane(model);
+    move = {
+        model,
+        startPoint: planePointAt(x, y, movePlane),
+        startPhysical: pose.physicalPosition!.clone(),
+        startSurface: pose.surfacePosition!.clone(),
+    };
+    trashZone.show();
+    uiManager.setMoving(true);
+}
 
-    const previousRigScale = rigScale;
-    const previousRigAngle = sceneRotator.getAngle();
-    const previousExplodeFactor = inspectMode.getExplodeFactor();
+/** Sets a model's placement pose: unit-scale scene position and real surface point. */
+function setModelPlacement(model: THREE.Object3D, physical: THREE.Vector3, surface: THREE.Vector3): void {
+    const pose = model.userData as PhysicalPose;
+    pose.physicalPosition = physical.clone();
+    pose.surfacePosition = surface.clone();
+    syncModelPosition(model);
+}
 
-    doResetModel(model);
+/**
+ * Slides the model with the finger, along the real surface: the scene offset
+ * moves its unit-scale pose, and the same offset taken back to the real world
+ * moves the surface point its shadow receiver hangs on.
+ */
+function updateMove(x: number, y: number): void {
+    if (!move) return;
+    trashZone.setHot(trashZone.contains(x, y));
 
-    historyManager.push('edit', {
-        description: 'Réinitialiser modèle',
+    const point = move.startPoint && movePlane ? planePointAt(x, y, movePlane) : null;
+    if (!move.startPoint || !point) return;
+
+    const sceneDelta = point.clone().sub(move.startPoint);
+    const realDelta = sceneToReal(point).sub(sceneToReal(move.startPoint));
+    setModelPlacement(
+        move.model,
+        move.startPhysical.clone().addScaledVector(sceneDelta, 1 / rigScale),
+        move.startSurface.clone().add(realDelta),
+    );
+}
+
+function endMove(x: number, y: number): void {
+    if (!move) return;
+    const { model, startPhysical, startSurface } = move;
+    const droppedOnTrash = trashZone.contains(x, y);
+    move = null;
+    movePlane = null;
+    trashZone.hide();
+    uiManager.setMoving(false);
+
+    const pose = model.userData as PhysicalPose;
+    const endPhysical = pose.physicalPosition!.clone();
+    const endSurface = pose.surfacePosition!.clone();
+
+    if (droppedOnTrash) {
+        // Deleted from where it was picked up, so undoing brings it back there.
+        setModelPlacement(model, startPhysical, startSurface);
+        deleteModel(model);
+        return;
+    }
+
+    if (endSurface.distanceTo(startSurface) < 0.001) return;
+
+    tutorialEvents.emit({ kind: 'model-moved' });
+    hintToast.show('view-gestures', 'Pinch or spread two fingers to adjust scene size, twist to rotate, or drag up or down to tilt.');
+    historyManager.push({
+        description: 'Move model',
         undo: () => {
-            model.position.copy(prevModelPos);
-            model.quaternion.copy(prevModelQuat);
-            model.scale.copy(prevModelScale);
-
-            for (const [mesh, t] of meshTransforms) {
-                mesh.position.copy(t.position);
-                mesh.quaternion.copy(t.quaternion);
-                mesh.scale.copy(t.scale);
-                mesh.visible = t.visible;
-            }
-
-            sceneRotator.setAngle(previousRigAngle, xrRig, placedModels);
-            updateRigScale(previousRigScale);
-            editMode.setPerceivedScale(1 / previousRigScale);
-            inspectMode.setExplodeFactor(previousExplodeFactor);
-
-            sceneRotator.refresh(xrRig, placedModels);
-            editMode.selectModel(model);
+            setModelPlacement(model, startPhysical, startSurface);
         },
         redo: () => {
-            doResetModel(model);
-            editMode.selectModel(model);
+            setModelPlacement(model, endPhysical, endSurface);
+        },
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Reset: the whole scene back to zero, as one undoable step
+// -----------------------------------------------------------------------------
+
+/**
+ * Puts every placed model back on the real surface it was placed on, upright.
+ *
+ * A model placed while the scene was rotated keeps that rotation baked into
+ * its scene pose (so it landed under the reticle); once the scene orientation
+ * is reset, that pose alone would show it elsewhere, possibly on its side.
+ * With an unrotated scene the real placement pose is the scene pose, scaled.
+ */
+function reanchorModelsToSurface(): void {
+    for (const model of placedModels) {
+        const pose = model.userData as PhysicalPose;
+        if (!pose.surfacePosition || !pose.surfaceRotation) continue;
+
+        pose.physicalPosition = pose.surfacePosition.clone();
+        pose.physicalRotation = pose.surfaceRotation.clone();
+        model.quaternion.copy(pose.physicalRotation);
+        syncModelPosition(model);
+        // The root turned: the cached bounding-box pivot offset is stale.
+        delete model.userData.pivotOffset;
+    }
+}
+
+type ModelPoses = Map<THREE.Object3D, { position: THREE.Vector3; rotation: THREE.Quaternion }>;
+
+/** Placed models' unit-scale root poses, to undo a {@link reanchorModelsToSurface}. */
+function snapshotModelPoses(): ModelPoses {
+    const poses: ModelPoses = new Map();
+    for (const model of placedModels) {
+        const pose = model.userData as PhysicalPose;
+        if (!pose.physicalPosition || !pose.physicalRotation) continue;
+        poses.set(model, {
+            position: pose.physicalPosition.clone(),
+            rotation: pose.physicalRotation.clone(),
+        });
+    }
+    return poses;
+}
+
+function restoreModelPoses(poses: ModelPoses): void {
+    for (const [model, { position, rotation }] of poses) {
+        const pose = model.userData as PhysicalPose;
+        pose.physicalPosition = position.clone();
+        pose.physicalRotation = rotation.clone();
+        model.quaternion.copy(rotation);
+        syncModelPosition(model);
+        delete model.userData.pivotOffset;
+    }
+}
+
+/** Every model in the scene, the dev model included. */
+function allModels(): THREE.Object3D[] {
+    return devModel ? [...placedModels, devModel] : placedModels;
+}
+
+/**
+ * Everything back to zero: no selection, every piece shown, every model
+ * reassembled (and set back down) and back where it was placed, upright, and
+ * the view unrotated at 100%.
+ */
+function doResetScene(): void {
+    clearSelection();
+    hiddenParts.showAll();
+    for (const model of allModels()) {
+        explodeController.setFactor(model, 0);
+    }
+
+    sceneRotator.reset(xrRig);
+    updateRigScale(1.0);
+    view.resetScaleState();
+    reanchorModelsToSurface();
+    measureTool.clear();
+}
+
+/** Reset: {@link doResetScene}, as one undoable step. */
+function resetScene(): void {
+    const previousRigScale = rigScale;
+    const previousSceneTransform = sceneRotator.getTransform();
+    const previousModelPoses = snapshotModelPoses();
+    const previousFactors = new Map(allModels().map((model) => [model, explodeController.getFactor(model)]));
+    const previouslyHidden = [...hiddenParts.meshes];
+    const previousRuler = measureTool.getPoints();
+
+    doResetScene();
+    hintToast.show('undo-reset', 'Scene reset — tap the top-right arrow to undo.', 2);
+
+    historyManager.push({
+        description: 'Reset scene',
+        undo: () => {
+            measureTool.setPoints(previousRuler);
+            restoreModelPoses(previousModelPoses);
+            sceneRotator.setTransform(previousSceneTransform, xrRig);
+            view.setPerceivedScale(1 / previousRigScale);
+            for (const [model, factor] of previousFactors) {
+                explodeController.setFactor(model, factor);
+            }
+            hiddenParts.rehide(previouslyHidden);
+        },
+        redo: () => {
+            doResetScene();
         },
     });
 }
 
 /**
- * Applies an exploded-view offset to every placed (and, in dev mode, the dev)
- * model. A factor of 0 restores the assembled pose; higher factors push each
- * part radially outward from its own model's center.
+ * Undoes what a tutorial run leaves behind, without recording it: the tour's
+ * actions were recorded as it went, and undoing them now would replay state
+ * this reset just wiped.
  */
-function explode(factor: number): void {
-    const models = devModel ? [...placedModels, devModel] : placedModels;
-
-    for (const model of models) {
-        prepareExplode(model);
-
-        model.traverse((child) => {
-            if (!(child instanceof THREE.Mesh)) return;
-            const rest = child.userData.explodeRest as THREE.Vector3 | undefined;
-            const dir = child.userData.explodeDir as THREE.Vector3 | undefined;
-            if (!rest || !dir) return;
-
-            child.position.copy(rest).addScaledVector(dir, factor);
-        });
-    }
+function resetSceneState(): void {
+    doResetScene();
+    historyManager.clear();
 }
 
 /**
- * Caches, once per model, each part's assembled local position and the radial
- * direction (in that part's parent local space) that points away from the
- * model center. Precomputing keeps the per-gesture {@link explode} pass cheap.
+ * Scene pose of a placed model's shadow receiver: on the real surface it was
+ * placed on, right under where the model currently appears. The scene is
+ * rotated by moving the rig, so the surface must be mapped back through it,
+ * or it would turn (and tilt) with the models instead of staying on the table.
  */
-function prepareExplode(model: THREE.Object3D): void {
-    if (model.userData.explodePrepared) return;
+function shadowSurfacePose(model: THREE.Object3D): ShadowSurfacePose {
+    const { surfacePosition, surfaceRotation } = model.userData as PhysicalPose;
+    if (!surfacePosition || !surfaceRotation) {
+        return { position: model.position, quaternion: model.quaternion };
+    }
 
-    model.updateWorldMatrix(true, true);
-    const modelCenter = new THREE.Box3()
-        .setFromObject(model)
-        .getCenter(new THREE.Vector3());
+    // Where the model appears in the real world, projected onto the surface.
+    xrRig.updateMatrix();
+    const apparent = model.position.clone().applyMatrix4(xrRig.matrix.clone().invert());
+    const normal = new THREE.Vector3(0, 1, 0).applyQuaternion(surfaceRotation);
+    apparent.addScaledVector(normal, -normal.dot(apparent.clone().sub(surfacePosition)));
 
-    const meshCenter = new THREE.Vector3();
-    const offset = new THREE.Vector3();
-    const parentInverse = new THREE.Matrix4();
-    const toParentLocal = new THREE.Matrix3();
-
-    model.traverse((child) => {
-        if (!(child instanceof THREE.Mesh)) return;
-        const mesh = child as THREE.Mesh;
-
-        mesh.geometry.computeBoundingBox();
-        const box = mesh.geometry.boundingBox;
-        if (!box) return;
-
-        // World-space center of this part...
-        box.getCenter(meshCenter).applyMatrix4(mesh.matrixWorld);
-        // ...as a radial offset from the model center, rotated/scaled into the
-        // part's parent local frame so it adds straight onto mesh.position.
-        offset.copy(meshCenter).sub(modelCenter);
-        if (mesh.parent) {
-            parentInverse.copy(mesh.parent.matrixWorld).invert();
-            toParentLocal.setFromMatrix4(parentInverse);
-            offset.applyMatrix3(toParentLocal);
-        }
-
-        mesh.userData.explodeRest = mesh.position.clone();
-        mesh.userData.explodeDir = offset.clone();
-    });
-
-    model.userData.explodePrepared = true;
+    const pose: ShadowSurfacePose = {
+        position: new THREE.Vector3(),
+        quaternion: new THREE.Quaternion(),
+    };
+    realToScene(xrRig, apparent, surfaceRotation, pose.position, pose.quaternion);
+    return pose;
 }
 
 /**
@@ -874,8 +1318,18 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     perf.frame(_timestamp);
     devTick?.();
 
+    hiddenParts.tick(lastFrameTime === null ? 0 : _timestamp - lastFrameTime);
+    lastFrameTime = _timestamp;
+
     if (isDevMode && spatialMappingOverlay) {
         spatialMappingOverlay.updateDev(camera);
+    }
+
+    const measuring = modeManager.currentName === 'measure';
+    /** Real surface under the crosshair, once mapping has stabilized (Measure only). */
+    let measureSurface: THREE.Vector3 | null = null;
+    if (measuring && isDevMode && spatialMappingOverlay.isComplete) {
+        measureSurface = devSurfaceAtCenter();
     }
 
     if (frame) {
@@ -908,15 +1362,24 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
                 new THREE.Matrix4().fromArray(pose.transform.matrix).decompose(posePosition, poseRotation, poseScale);
             }
 
+            if (debugHitAxes) {
+                showDebugHitPose(pose);
+            }
+
+            // The hit-test ray is cast from the viewer, through the crosshair.
+            if (measuring && pose && spatialMappingOverlay.isComplete) {
+                measureSurface = posePosition.clone();
+            }
+
             const placementArmed =
-                modeManager.currentName === 'edit' && editMode.isArmed;
+                modeManager.currentName === 'scene' && sceneMode.isArmed;
             if (pose && !spatialMappingOverlay.isComplete) {
                 // Still mapping: show where the surface is, but hold the ghost
                 // preview until the surface has stabilized.
-                placementOverlay.updateReticle(posePosition, poseRotation, rigScale, true);
+                placementOverlay.updateReticle(posePosition, poseRotation, xrRig, true);
                 if (previewModel) previewModel.visible = false;
             } else if (pose && placementArmed && previewModel) {
-                const inRange = placementOverlay.updateReticle(posePosition, poseRotation, rigScale);
+                const inRange = placementOverlay.updateReticle(posePosition, poseRotation, xrRig);
 
                 previewModel.userData.physicalPosition = posePosition.clone();
                 previewModel.userData.physicalRotation = poseRotation.clone();
@@ -926,9 +1389,8 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
                 previewModel.visible = inRange;
 
                 if (inRange) {
-                    // Apply the rigScale to the position
-                    previewModel.position.copy(posePosition).multiplyScalar(rigScale);
-                    previewModel.quaternion.copy(poseRotation);
+                    // Map the real hit pose through the rig (scale and rotation)
+                    realToScene(xrRig, posePosition, poseRotation, previewModel.position, previewModel.quaternion);
 
                     // Set scale from currentScaleMatrix (auto-fit scale)
                     const modelScale = new THREE.Vector3();
@@ -947,6 +1409,23 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
             spatialMappingOverlay.updateWebXR(hasSurface);
         }
     }
+    if (placementDebug) {
+        updatePlacementDebug();
+    }
+
+    // Receivers are anchored to the real world: they follow every rig change
+    // (rotation, scale, undo), cheaply, for the handful of placed models.
+    for (const model of placedModels) {
+        shadowSystem.updateSurface(model, shadowSurfacePose(model));
+    }
+
+    measureTool.setSurface(measureSurface);
+    measureTool.update(viewCamera());
+    if (measuring) {
+        measureOverlay.update(measureTool.target, measureTool.nextEnd);
+        uiManager.setMeasureCanAdd(measureTool.target !== null);
+    }
+
     if (uiManager.showPickingColors) {
         pickHelper.renderPickingDebug(renderer, scene, camera);
     } else {

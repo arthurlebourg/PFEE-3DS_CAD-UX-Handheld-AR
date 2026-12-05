@@ -5,50 +5,132 @@ import { injectTutorialStyles } from './tutorialStyles.js';
 
 interface CheatItem {
     glyph: GlyphName;
-    gesture: string;
-    effect: string;
+    title: string;
+    description: string;
 }
 
-const MODE_LABELS: Record<ModeName, string> = {
-    edit: 'Mode Édition',
-    inspect: 'Mode Inspection',
+/** Gestures that work everywhere, then those of each interaction state. */
+type SectionName = 'view' | ModeName;
+
+const SECTION_LABELS: Record<SectionName, string> = {
+    view: 'Everywhere',
+    scene: 'No selection',
+    selection: 'With selection',
+    measure: 'Measuring',
 };
 
 /**
- * The same gesture means different things per mode — a two-finger pinch scales
- * in Édition and explodes in Inspection — so the sheet is grouped by mode
- * rather than by gesture, with the mode you are in listed first.
+ * The view gestures mean the same everywhere; the one-finger gestures depend
+ * on whether something is selected. So the sheet opens with the view, then
+ * lists the state you are in before the other one.
  */
-const CHEATSHEET: Record<ModeName, CheatItem[]> = {
-    edit: [
+const CHEATSHEET: Record<SectionName, CheatItem[]> = {
+    view: [
         {
-            glyph: 'tap',
-            gesture: 'Toucher',
-            effect: 'Poser le modèle armé, ou sélectionner un modèle déjà posé.',
-        },
-        {
-            glyph: 'hold-drag',
-            gesture: 'Maintenir 1 s, puis glisser',
-            effect: 'Un joystick apparaît : faites tourner la scène horizontalement.',
+            glyph: 'twist',
+            title: 'Rotation',
+            description: 'Twist two fingers to rotate the scene around the vertical axis.',
         },
         {
             glyph: 'pinch',
-            gesture: 'Pincer à deux doigts',
-            effect: "Ajuster l'échelle perçue de la scène, de 10 % à 1000 %.",
+            title: 'Zoom / Scale',
+            description: 'Pinch or spread two fingers to adjust the scene size (10% to 1000%).',
+        },
+        {
+            glyph: 'tilt',
+            title: 'Tilt',
+            description: 'Drag two fingers up or down to tilt the scene.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Undo / Redo',
+            description: 'Tap the arrows in the top-right to undo or redo an action.',
         },
     ],
-    inspect: [
-        { glyph: 'tap', gesture: 'Toucher', effect: 'Sélectionner une pièce du modèle.' },
+    scene: [
+        {
+            glyph: 'tap',
+            title: 'Place model',
+            description: 'Aim at a detected flat surface and tap the screen to place the model.',
+        },
+        {
+            glyph: 'tap',
+            title: 'Select a part',
+            description: 'Tap a part of the model to enter selection mode and show its tools.',
+        },
+        {
+            glyph: 'drag',
+            title: 'Move or delete',
+            description: 'Drag a finger on a model to move it on the surface. Release over the trash to delete it.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Choose a model',
+            description: 'Tap the "Models" button to open the 3D catalog.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Reset',
+            description: 'Tap the "Reset" button to reset the whole scene.',
+        },
+    ],
+    selection: [
+        {
+            glyph: 'hold-up',
+            title: 'Exploded view',
+            description: 'Hold for ½ s, then drag up to separate parts, down to reassemble them.',
+        },
+        {
+            glyph: 'double-tap',
+            title: 'Hide a part',
+            description: 'Double-tap a part to temporarily hide it and see inside.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Show all parts',
+            description: 'Tap "Show all" in the toolbar to reveal all hidden parts.',
+        },
         {
             glyph: 'slide-y',
-            gesture: 'Glisser sur le rail gauche',
-            effect: 'Élargir la sélection à l’ensemble qui contient la pièce.',
+            title: 'Expand selection',
+            description: 'Drag on the left vertical rail to expand selection to the subassembly or model.',
         },
-        { glyph: 'double-tap', gesture: 'Double-toucher', effect: 'Masquer la pièce visée.' },
         {
-            glyph: 'pinch',
-            gesture: 'Pincer à deux doigts',
-            effect: 'Éclater la vue : les pièces s’écartent du centre du modèle.',
+            glyph: 'tap',
+            title: 'Edit selection',
+            description: 'Tap a part to add or remove it. Tap empty space to deselect all.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Invert selection',
+            description: 'Tap "Invert" in the toolbar to invert the selection.',
+        },
+    ],
+    measure: [
+        {
+            glyph: 'ui-tap',
+            title: 'Measure',
+            description: 'With nothing selected, tap "Measure" to show a crosshair at the centre of the screen.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Place the ends',
+            description: 'Aim the crosshair at a part or a surface and tap + for each end. The length shows in the middle.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'New ruler',
+            description: 'Tap + again to start a new ruler; it replaces the previous one.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Remove',
+            description: 'Undo removes the last end placed. Reset removes the ruler.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Done',
+            description: 'Tap "Done" to go back. The ruler stays where it is in the room.',
         },
     ],
 };
@@ -109,11 +191,15 @@ export class CheatSheet {
     }
 
     private render(mode: ModeName): void {
-        const ordered: ModeName[] = mode === 'edit' ? ['edit', 'inspect'] : ['inspect', 'edit'];
+        const ordered: SectionName[] = mode === 'measure'
+            ? ['view', 'measure', 'scene', 'selection']
+            : mode === 'scene'
+                ? ['view', 'scene', 'selection', 'measure']
+                : ['view', 'selection', 'scene', 'measure'];
 
         this.card.innerHTML = `
             <div class="ar-cs-head">
-                <div class="ar-cs-title">Gestes</div>
+                <div class="ar-cs-title">Help & Gestures</div>
             </div>
             ${ordered.map((name) => this.renderSection(name)).join('')}
         `;
@@ -121,13 +207,13 @@ export class CheatSheet {
         const close = document.createElement('button');
         close.className = 'ar-cs-close';
         close.textContent = '✕';
-        close.setAttribute('aria-label', 'Fermer');
+        close.setAttribute('aria-label', 'Close');
         this.onPointerDown(close, () => this.close());
         this.card.querySelector('.ar-cs-head')?.appendChild(close);
 
         const replay = document.createElement('button');
         replay.className = 'ar-tut-btn primary';
-        replay.textContent = 'Revoir le guide';
+        replay.textContent = 'Replay guide';
         this.onPointerDown(replay, () => {
             this.close();
             this.onReplay();
@@ -139,23 +225,23 @@ export class CheatSheet {
         this.card.appendChild(foot);
     }
 
-    private renderSection(mode: ModeName): string {
-        const rows = CHEATSHEET[mode]
+    private renderSection(section: SectionName): string {
+        const rows = CHEATSHEET[section]
             .map(
                 (item) => `
                 <div class="ar-cs-row">
                     <div class="ar-cs-glyph">${glyphSvg(item.glyph)}</div>
                     <div>
-                        <div class="ar-cs-gesture">${item.gesture}</div>
-                        <div class="ar-cs-effect">${item.effect}</div>
+                        <div class="ar-cs-item-title">${item.title}</div>
+                        <div class="ar-cs-item-desc">${item.description}</div>
                     </div>
                 </div>`,
             )
             .join('');
 
         return `
-            <div class="ar-cs-section" data-mode="${mode}">
-                <div class="ar-cs-section-title">${MODE_LABELS[mode]}</div>
+            <div class="ar-cs-section" data-section="${section}">
+                <div class="ar-cs-section-title">${SECTION_LABELS[section]}</div>
                 ${rows}
             </div>`;
     }
