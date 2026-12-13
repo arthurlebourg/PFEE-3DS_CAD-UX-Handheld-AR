@@ -1,9 +1,6 @@
 import * as THREE from 'three';
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
-/** The models' up axis may lean at most this far from the vertical. */
-const MAX_TILT_RAD = Math.PI / 2;
-const TILT_CLAMP_ITERATIONS = 24;
 
 /**
  * Perceived placement of the scene in the real world: a scene point p (at
@@ -82,7 +79,7 @@ export class SceneRotator {
 
         const delta = new THREE.Quaternion()
             .setFromAxisAngle(WORLD_UP, yaw)
-            .multiply(new THREE.Quaternion().setFromAxisAngle(this.tiltAxis, this.clampTilt(tilt)));
+            .multiply(new THREE.Quaternion().setFromAxisAngle(this.tiltAxis, tilt));
 
         this.orientation.copy(this.gestureStartOrientation).premultiply(delta);
         this.offset
@@ -112,37 +109,6 @@ export class SceneRotator {
         this.orientation.copy(transform.orientation);
         this.offset.copy(transform.offset);
         this.applyRig(xrRig);
-    }
-
-    /**
-     * Shrinks the tilt so the models' up axis never leans past
-     * {@link MAX_TILT_RAD}. Bisection, as the lean is not monotonic in the
-     * tilt once the gesture starts from an already tilted orientation.
-     */
-    private clampTilt(tilt: number): number {
-        const startLean = this.leanAfterTilt(0);
-        const limit = Math.max(MAX_TILT_RAD, startLean);
-        if (this.leanAfterTilt(tilt) <= limit) return tilt;
-
-        let allowed = 0;
-        let rejected = tilt;
-        for (let i = 0; i < TILT_CLAMP_ITERATIONS; i++) {
-            const middle = (allowed + rejected) / 2;
-            if (this.leanAfterTilt(middle) <= limit) {
-                allowed = middle;
-            } else {
-                rejected = middle;
-            }
-        }
-        return allowed;
-    }
-
-    /** Angle between the vertical and the models' up axis after a tilt. */
-    private leanAfterTilt(tilt: number): number {
-        const up = WORLD_UP.clone()
-            .applyQuaternion(this.gestureStartOrientation)
-            .applyAxisAngle(this.tiltAxis, tilt);
-        return up.angleTo(WORLD_UP);
     }
 
     /**

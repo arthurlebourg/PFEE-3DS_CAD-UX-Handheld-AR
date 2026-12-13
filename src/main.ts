@@ -27,8 +27,11 @@ import { TutorialManager } from './tutorial/tutorialManager.js';
 import { PlacementOverlay } from './ui/placementOverlay.js';
 import { HierarchySlider } from './ui/hierarchySlider.js';
 import { ExplodeGauge } from './ui/explodeGauge.js';
+import { ScaleIndicator } from './ui/scaleIndicator.js';
+import { SelectionPulse } from './ui/selectionPulse.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
+import { MiniMapOverlay, type MiniMapPoint } from './ui/miniMapOverlay.js';
 import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
 import { PlaneDetector } from './scene/planeDetector.js';
 import { SurfacePainter } from './scene/surfacePainter.js';
@@ -87,8 +90,11 @@ let modeManager: ModeManager;
 let tutorial: TutorialManager;
 let placementOverlay: PlacementOverlay;
 let explodeGauge: ExplodeGauge;
+let scaleIndicator: ScaleIndicator;
+let selectionPulse: SelectionPulse;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
+let miniMapOverlay: MiniMapOverlay;
 /** Previous animation-loop timestamp, to advance the fades. */
 let lastFrameTime: number | null = null;
 
@@ -228,10 +234,16 @@ function init(): void {
 
     explodeGauge = new ExplodeGauge(HOLD_DELAY_MS);
     explodeGauge.attach(document.body);
+    scaleIndicator = new ScaleIndicator();
+    scaleIndicator.attach(document.body);
+    selectionPulse = new SelectionPulse();
+    selectionPulse.attach(document.body);
     trashZone = new TrashZone();
     trashZone.attach(document.body);
     measureOverlay = new MeasureOverlay();
     measureOverlay.attach(document.body);
+    miniMapOverlay = new MiniMapOverlay(isDevMode);
+    miniMapOverlay.attach(document.body);
 
     measureTool = new MeasureTool(xrRig, {
         probeModel: () => modelPointAtCenter(),
@@ -269,6 +281,15 @@ function init(): void {
         onRigScale: (scale) => {
             updateRigScale(scale);
             tutorialEvents.emit({ kind: 'scale-changed', perceived: 1 / scale });
+        },
+        onZoom: (perceived, snapped) => {
+            scaleIndicator.show(perceived, snapped);
+        },
+        onSnap: () => {
+            navigator.vibrate?.(10);
+        },
+        onZoomEnd: () => {
+            scaleIndicator.release();
         },
         beginSceneRotation: () => {
             gestureYaw = 0;
@@ -322,10 +343,35 @@ function init(): void {
         },
     });
 
-    const pickMesh = (inputSource?: XRInputSource) => pickHelper.pickXR(inputSource, renderer, scene, perf);
+    const pickMesh = (inputSource?: XRInputSource) => {
+        lastTapPoint = tapPointOf(inputSource);
+        return pickHelper.pickXR(inputSource, renderer, scene, perf);
+    };
+
+    // Hold-and-slide explode, shared by Scene and Selection; each state
+    // decides which models the hold explodes.
+    const explodeDeps = {
+        showHoldPending: (x: number, y: number) => {
+            explodeGauge.showPending(x, y);
+        },
+        hideHoldFeedback: () => {
+            explodeGauge.hide();
+        },
+        updateExplode: (dy: number) => {
+            updateExplode(dy);
+        },
+        endExplode: () => {
+            endExplode();
+        },
+    };
 
     sceneMode = new SceneMode({
         view,
+        ...explodeDeps,
+        beginExplode: (x, y) => {
+            const model = movableModelAt(x, y);
+            beginExplode(model ? [model] : allModels(), x, y);
+        },
         placeModel: () => {
             if (!spatialMappingOverlay.isComplete) {
                 return false;
@@ -367,21 +413,9 @@ function init(): void {
         hidePiece: (mesh) => {
             hidePiece(mesh);
         },
-        showHoldPending: (x, y) => {
-            explodeGauge.showPending(x, y);
-        },
-        hideHoldFeedback: () => {
-            explodeGauge.hide();
-        },
+        ...explodeDeps,
         beginExplode: (x, y) => {
-            beginExplode(x, y);
-        },
-        updateExplode: (dy) => {
-            updateExplode(dy);
-        },
-        endExplode: () => {
-            explodeController.endGesture();
-            explodeGauge.hide();
+            beginExplode(selectionModels(), x, y);
         },
     });
 
@@ -457,6 +491,7 @@ function init(): void {
             spatialMappingOverlay.hide();
             placementOverlay.setVisible(false);
             explodeGauge.hide();
+            scaleIndicator.hide();
             measureTool.setVisible(false);
             clearSelection();
             modeManager.setMode('scene');
@@ -821,6 +856,19 @@ function syncState(): void {
     modeManager.setMode(selecting ? 'selection' : 'scene');
 }
 
+/** Where the last pick happened, in CSS pixels, for the selection pulse. */
+let lastTapPoint: { x: number; y: number } | null = null;
+
+/** CSS-pixel point of an XR screen tap (its axes run -1..1, Y down). */
+function tapPointOf(inputSource?: XRInputSource): { x: number; y: number } | null {
+    const axes = inputSource?.gamepad?.axes;
+    if (inputSource?.targetRayMode !== 'screen' || !axes || axes.length < 2) return null;
+    return {
+        x: (axes[0] * 0.5 + 0.5) * window.innerWidth,
+        y: (axes[1] * 0.5 + 0.5) * window.innerHeight,
+    };
+}
+
 /** The piece the last tap dropped from the selection, for a double tap on it. */
 let justDeselected: THREE.Mesh[] = [];
 
@@ -840,6 +888,7 @@ function togglePiece(mesh: THREE.Mesh | null): void {
         pickHelper.handleMeshSelection(mesh);
         if (isNewSelection) {
             hierarchySlider.setHierarchy(pickHelper.getSelectableAncestorChain(mesh));
+            if (lastTapPoint) selectionPulse.play(lastTapPoint.x, lastTapPoint.y);
         }
         tutorialEvents.emit({ kind: 'part-picked' });
     } else {
@@ -878,13 +927,23 @@ function hidePiece(mesh: THREE.Mesh): void {
 }
 
 // -----------------------------------------------------------------------------
-// Exploded view: hold, then slide up / down
+// Exploded view: hold, then slide up / down (Scene and Selection)
 // -----------------------------------------------------------------------------
 
 /** Share of the screen height a slide covers from assembled to fully exploded. */
-const EXPLODE_SLIDE_FRACTION = 0.4;
+const EXPLODE_SLIDE_FRACTION = 0.24;
+/**
+ * Factor an assembled model eases open to as soon as the hold fires (a
+ * tenth of the gauge): the parts visibly part, so the user knows the slide
+ * will work.
+ */
+const EXPLODE_NUDGE_FACTOR = 0.15;
+/** A slide shorter than this is finger jitter: releasing undoes the nudge. */
+const EXPLODE_SLIDE_MIN_PX = 10;
 
 let explodeModels: THREE.Object3D[] = [];
+/** Whether the finger has slid since the hold fired. */
+let explodeSlid = false;
 
 /** The models holding the selection, in placement order. */
 function selectionModels(): THREE.Object3D[] {
@@ -896,24 +955,34 @@ function selectionModels(): THREE.Object3D[] {
     return [...models];
 }
 
-function beginExplode(x: number, y: number): void {
-    explodeModels = selectionModels();
+function beginExplode(models: THREE.Object3D[], x: number, y: number): void {
+    explodeModels = models;
     if (explodeModels.length === 0) {
         explodeGauge.hide();
         return;
     }
 
-    explodeController.beginGesture(explodeModels);
+    explodeSlid = false;
+    explodeController.beginGesture(explodeModels, EXPLODE_NUDGE_FACTOR);
     navigator.vibrate?.(10);
     explodeGauge.showActive(x, y, explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
 }
 
 function updateExplode(dy: number): void {
     if (explodeModels.length === 0) return;
+    if (Math.abs(dy) >= EXPLODE_SLIDE_MIN_PX) explodeSlid = true;
 
     const delta = (-dy / (window.innerHeight * EXPLODE_SLIDE_FRACTION)) * MAX_EXPLODE_FACTOR;
     explodeController.updateGesture(delta);
     explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+}
+
+function endExplode(): void {
+    explodeGauge.hide();
+    if (explodeModels.length === 0) return;
+
+    explodeController.endGesture(explodeSlid);
+    explodeModels = [];
 }
 
 // -----------------------------------------------------------------------------
@@ -1267,7 +1336,14 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     perf.frame(_timestamp);
     devTick?.();
 
-    hiddenParts.tick(lastFrameTime === null ? 0 : _timestamp - lastFrameTime);
+    const frameMs = lastFrameTime === null ? 0 : _timestamp - lastFrameTime;
+    hiddenParts.tick(frameMs);
+    if (explodeController.isAnimating) {
+        explodeController.tick(frameMs);
+        if (explodeModels.length > 0) {
+            explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+        }
+    }
     lastFrameTime = _timestamp;
 
     if (isDevMode && spatialMappingOverlay) {
@@ -1381,10 +1457,61 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         measureOverlay.update(measureTool.target, measureTool.nextEnd);
         uiManager.setMeasureCanAdd(measureTool.target !== null);
     }
+    updateMiniMap();
 
     if (uiManager.showPickingColors) {
         pickHelper.renderPickingDebug(renderer, scene, camera);
     } else {
         renderer.render(scene, camera);
     }
+}
+
+const miniMapFrustum = new THREE.Frustum();
+const miniMapProjScreen = new THREE.Matrix4();
+const miniMapInvRig = new THREE.Matrix4();
+const miniMapBox = new THREE.Box3();
+const miniMapVec = new THREE.Vector3();
+const miniMapCamPos = new THREE.Vector3();
+const miniMapCamDir = new THREE.Vector3();
+const MINI_MAP_ZERO: MiniMapPoint = { x: 0, z: 0 };
+
+function updateMiniMap(): void {
+    if (!spatialMappingOverlay.isComplete) {
+        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+        return;
+    }
+
+    const cam = viewCamera();
+    cam.updateMatrixWorld();
+    xrRig.updateMatrixWorld();
+    miniMapProjScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    miniMapFrustum.setFromProjectionMatrix(miniMapProjScreen);
+    miniMapInvRig.copy(xrRig.matrixWorld).invert();
+
+    const offscreenModels: MiniMapPoint[] = [];
+    for (const model of allModels()) {
+        if (!isShown(model)) continue;
+        miniMapBox.setFromObject(model);
+        if (miniMapBox.isEmpty()) continue;
+        if (miniMapFrustum.intersectsBox(miniMapBox)) {
+            miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+            return;
+        }
+        miniMapBox.getCenter(miniMapVec).applyMatrix4(miniMapInvRig);
+        offscreenModels.push({ x: miniMapVec.x, z: miniMapVec.z });
+    }
+
+    if (offscreenModels.length === 0) {
+        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+        return;
+    }
+
+    cam.getWorldPosition(miniMapCamPos).applyMatrix4(miniMapInvRig);
+    cam.getWorldDirection(miniMapCamDir).transformDirection(miniMapInvRig);
+    miniMapOverlay.update(
+        true,
+        { x: miniMapCamPos.x, z: miniMapCamPos.z },
+        { x: miniMapCamDir.x, z: miniMapCamDir.z },
+        offscreenModels,
+    );
 }
