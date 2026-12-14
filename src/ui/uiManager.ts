@@ -1,4 +1,4 @@
-import { createIcons, Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal, Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check, LayoutPanelTop } from 'lucide';
+import { createIcons, Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal, Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check, LayoutPanelTop, Scissors } from 'lucide';
 import type { ModeName } from '../modes/interactionMode.js';
 import { ModelPicker } from './modelPicker.js';
 
@@ -33,6 +33,8 @@ export interface UIManagerCallbacks {
     onHelp?: () => void;
     /** Toggles the detected-planes overlay (optional: only shown when plane-detection is supported). */
     onTogglePlanes?: () => void;
+    /** Toggles the clipping plane panel. */
+    onToggleClipping?: () => void;
 }
 
 /**
@@ -90,6 +92,7 @@ export class UIManager {
     private container = document.createElement('div');
     private btnPlanes: HTMLButtonElement | null = null;
     private planesActive = false;
+    private btnClipping: HTMLButtonElement | null = null;
 
     private btnGear = document.createElement('button');
     private btnDebug: HTMLButtonElement | null = null;
@@ -359,6 +362,25 @@ export class UIManager {
         this.hydrateIcons();
     }
 
+    /** Adds the "Clipping" button to the quick column. Call once a model is placed. */
+    public enableClippingButton(): void {
+        if (this.btnClipping) return;
+        const btn = document.createElement('button');
+        btn.className = 'ar-quick-btn btn-clipping';
+        btn.innerHTML = `<i data-lucide="scissors"></i>`;
+        btn.setAttribute('aria-label', 'Toggle clipping plane');
+        btn.addEventListener('beforexrselect', (e) => e.preventDefault());
+        this.addPointerDownListener(btn, () => this.callbacks.onToggleClipping?.());
+        this.btnClipping = btn;
+        this.quickContainer.appendChild(this.quickItem(btn, 'Coupe'));
+        this.hydrateIcons();
+    }
+
+    /** Reflects the external active state of the clipping panel on the button. */
+    public setClippingActive(active: boolean): void {
+        this.btnClipping?.classList.toggle('active', active);
+    }
+
     /** Hides the toolbar while a model is dragged, so it never covers the trash. */
     public setMoving(moving: boolean): void {
         this.moving = moving;
@@ -421,6 +443,7 @@ export class UIManager {
                 Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal,
                 Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check,
                 LayoutPanelTop,
+                Scissors,
             }
         });
     }

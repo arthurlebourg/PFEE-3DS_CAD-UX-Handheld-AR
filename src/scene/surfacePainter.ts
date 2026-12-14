@@ -22,7 +22,7 @@ const SNAP_MIN_CELLS = 3;
 /** Maximum vertical distance to snap to a level. */
 const SNAP_MAX_DIST = 0.20;
 
-/** Quad half-size drawn per cell (slightly smaller than CELL_SIZE for gaps). */
+/** Quad half-size drawn per cell — full size so adjacent cells touch seamlessly. */
 const QUAD_HALF = CELL_SIZE * 0.50;
 
 const LEVEL_COLORS = [
@@ -88,11 +88,8 @@ export class SurfacePainter {
         const key = `${gx},${gz}`;
         const existing = this.cells.get(key);
         if (existing) {
-            // Running average of Y for this cell.
             existing.y = (existing.y * existing.count + y) / (existing.count + 1);
             existing.count++;
-
-            // Update the level this cell belongs to.
             const level = this.levelForY(existing.y);
             if (level) level.dirty = true;
         } else {

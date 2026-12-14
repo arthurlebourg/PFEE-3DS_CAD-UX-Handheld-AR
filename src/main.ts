@@ -5,7 +5,6 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { isDevMode, setupDevMode } from './devMode.js';
 
 import { UIManager } from './ui/uiManager.js';
-import { StartScreen } from './ui/startScreen.js';
 import { PerfProbe } from './ui/perf.js';
 import { PickHelper } from './scene/picking.js';
 import { SceneRotator, realToScene } from './scene/sceneRotator.js';
@@ -27,14 +26,13 @@ import { TutorialManager } from './tutorial/tutorialManager.js';
 import { PlacementOverlay } from './ui/placementOverlay.js';
 import { HierarchySlider } from './ui/hierarchySlider.js';
 import { ExplodeGauge } from './ui/explodeGauge.js';
-import { ScaleIndicator } from './ui/scaleIndicator.js';
-import { SelectionPulse } from './ui/selectionPulse.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
-import { MiniMapOverlay, type MiniMapPoint } from './ui/miniMapOverlay.js';
 import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
 import { PlaneDetector } from './scene/planeDetector.js';
 import { SurfacePainter } from './scene/surfacePainter.js';
+import { ClippingController } from './scene/clippingController.js';
+import { ClippingPanel } from './ui/clippingPanel.js';
 
 const modules = import.meta.glob('../assets/*.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 const modelUrls: Record<string, string> = {};
@@ -90,11 +88,8 @@ let modeManager: ModeManager;
 let tutorial: TutorialManager;
 let placementOverlay: PlacementOverlay;
 let explodeGauge: ExplodeGauge;
-let scaleIndicator: ScaleIndicator;
-let selectionPulse: SelectionPulse;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
-let miniMapOverlay: MiniMapOverlay;
 /** Previous animation-loop timestamp, to advance the fades. */
 let lastFrameTime: number | null = null;
 
@@ -115,7 +110,8 @@ let spatialMappingOverlay: SpatialMappingOverlay;
 let historyManager: HistoryStack;
 let planeDetector: PlaneDetector;
 let surfacePainter: SurfacePainter;
-
+let clippingController: ClippingController;
+let clippingPanel: ClippingPanel;
 
 /** The model being dragged, and where the drag started (see beginMove). */
 interface MoveState {
@@ -189,6 +185,8 @@ function init(): void {
     pickHelper = new PickHelper();
     planeDetector = new PlaneDetector(scene, xrRig);
     surfacePainter = new SurfacePainter(xrRig);
+    clippingController = new ClippingController(scene);
+    renderer.localClippingEnabled = true;
     placementOverlay = new PlacementOverlay(scene);
     hierarchySlider = new HierarchySlider((node, level) => {
         pickHelper.selectNode(node);
@@ -222,6 +220,7 @@ function init(): void {
             onPerfToggle: (showPerf) => perf.setVisible(showPerf),
             onHelp: () => tutorial.toggleCheatSheet(),
             onTogglePlanes: () => surfacePainter.setVisible(!surfacePainter.visible),
+            onToggleClipping: () => toggleClipping(),
         },
         availableModels,
         isDevMode  // ← active les boutons debug (perf, picking colors) en dev uniquement
@@ -229,21 +228,25 @@ function init(): void {
 
     uiManager.attach(document.body);
     placementOverlay.attach(document.body);
+
+    clippingPanel = new ClippingPanel({
+        onToggle: (active) => {
+            if (active) clippingController.enable(); else clippingController.disable();
+            uiManager.setClippingActive(active);
+        },
+        onAxis: (axis) => clippingController.setAxis(axis),
+        onProgress: (p) => clippingController.setProgress(p),
+    });
+    clippingPanel.attach(document.body);
     uiManager.updateHistoryState(false, false);
     sceneRotator = new SceneRotator();
 
     explodeGauge = new ExplodeGauge(HOLD_DELAY_MS);
     explodeGauge.attach(document.body);
-    scaleIndicator = new ScaleIndicator();
-    scaleIndicator.attach(document.body);
-    selectionPulse = new SelectionPulse();
-    selectionPulse.attach(document.body);
     trashZone = new TrashZone();
     trashZone.attach(document.body);
     measureOverlay = new MeasureOverlay();
     measureOverlay.attach(document.body);
-    miniMapOverlay = new MiniMapOverlay(isDevMode);
-    miniMapOverlay.attach(document.body);
 
     measureTool = new MeasureTool(xrRig, {
         probeModel: () => modelPointAtCenter(),
@@ -281,15 +284,6 @@ function init(): void {
         onRigScale: (scale) => {
             updateRigScale(scale);
             tutorialEvents.emit({ kind: 'scale-changed', perceived: 1 / scale });
-        },
-        onZoom: (perceived, snapped) => {
-            scaleIndicator.show(perceived, snapped);
-        },
-        onSnap: () => {
-            navigator.vibrate?.(10);
-        },
-        onZoomEnd: () => {
-            scaleIndicator.release();
         },
         beginSceneRotation: () => {
             gestureYaw = 0;
@@ -343,35 +337,10 @@ function init(): void {
         },
     });
 
-    const pickMesh = (inputSource?: XRInputSource) => {
-        lastTapPoint = tapPointOf(inputSource);
-        return pickHelper.pickXR(inputSource, renderer, scene, perf);
-    };
-
-    // Hold-and-slide explode, shared by Scene and Selection; each state
-    // decides which models the hold explodes.
-    const explodeDeps = {
-        showHoldPending: (x: number, y: number) => {
-            explodeGauge.showPending(x, y);
-        },
-        hideHoldFeedback: () => {
-            explodeGauge.hide();
-        },
-        updateExplode: (dy: number) => {
-            updateExplode(dy);
-        },
-        endExplode: () => {
-            endExplode();
-        },
-    };
+    const pickMesh = (inputSource?: XRInputSource) => pickHelper.pickXR(inputSource, renderer, scene, perf);
 
     sceneMode = new SceneMode({
         view,
-        ...explodeDeps,
-        beginExplode: (x, y) => {
-            const model = movableModelAt(x, y);
-            beginExplode(model ? [model] : allModels(), x, y);
-        },
         placeModel: () => {
             if (!spatialMappingOverlay.isComplete) {
                 return false;
@@ -413,9 +382,21 @@ function init(): void {
         hidePiece: (mesh) => {
             hidePiece(mesh);
         },
-        ...explodeDeps,
+        showHoldPending: (x, y) => {
+            explodeGauge.showPending(x, y);
+        },
+        hideHoldFeedback: () => {
+            explodeGauge.hide();
+        },
         beginExplode: (x, y) => {
-            beginExplode(selectionModels(), x, y);
+            beginExplode(x, y);
+        },
+        updateExplode: (dy) => {
+            updateExplode(dy);
+        },
+        endExplode: () => {
+            explodeController.endGesture();
+            explodeGauge.hide();
         },
     });
 
@@ -464,15 +445,13 @@ function init(): void {
             optionalFeatures: ['dom-overlay', 'plane-detection'],
             domOverlay: { root: document.body },
         };
-        const arBtn = ARButton.createButton(renderer, arButtonOptions);
-        const startScreen = new StartScreen();
-        void startScreen.attach().then(() => startScreen.adoptARButton(arBtn));
+        const button = ARButton.createButton(renderer, arButtonOptions);
+        document.body.appendChild(button);
 
         renderer.xr.addEventListener('sessionstart', () => {
-            startScreen.dismiss();
             // Its "STOP AR" sits bottom centre, where the toolbar goes; the
             // Quit icon in the top-left corner replaces it in session.
-            arBtn.style.visibility = 'hidden';
+            button.style.visibility = 'hidden';
             uiManager.toggleVisibility(true);
             spatialMappingOverlay.start();
             placementOverlay.setVisible(true);
@@ -483,15 +462,13 @@ function init(): void {
             uiManager.enablePlanesButton();
         });
         renderer.xr.addEventListener('sessionend', () => {
-            arBtn.style.visibility = '';
-            startScreen.dismiss();
+            button.style.visibility = '';
             uiManager.toggleVisibility(false);
             perf.setVisible(false);
             tutorial.stop();
             spatialMappingOverlay.hide();
             placementOverlay.setVisible(false);
             explodeGauge.hide();
-            scaleIndicator.hide();
             measureTool.setVisible(false);
             clearSelection();
             modeManager.setMode('scene');
@@ -766,6 +743,10 @@ function placeModel(): void {
     pickHelper.registerModel(model);
     addPlacementDebug(model);
 
+    // Wire clipping to this model and reveal the button
+    clippingController.setModel(model);
+    uiManager.enableClippingButton();
+
     // The invisible receiver lies on the exact real surface used for placement.
     shadowSystem.registerModel(model, shadowSurfacePose(model));
 
@@ -856,19 +837,6 @@ function syncState(): void {
     modeManager.setMode(selecting ? 'selection' : 'scene');
 }
 
-/** Where the last pick happened, in CSS pixels, for the selection pulse. */
-let lastTapPoint: { x: number; y: number } | null = null;
-
-/** CSS-pixel point of an XR screen tap (its axes run -1..1, Y down). */
-function tapPointOf(inputSource?: XRInputSource): { x: number; y: number } | null {
-    const axes = inputSource?.gamepad?.axes;
-    if (inputSource?.targetRayMode !== 'screen' || !axes || axes.length < 2) return null;
-    return {
-        x: (axes[0] * 0.5 + 0.5) * window.innerWidth,
-        y: (axes[1] * 0.5 + 0.5) * window.innerHeight,
-    };
-}
-
 /** The piece the last tap dropped from the selection, for a double tap on it. */
 let justDeselected: THREE.Mesh[] = [];
 
@@ -888,7 +856,6 @@ function togglePiece(mesh: THREE.Mesh | null): void {
         pickHelper.handleMeshSelection(mesh);
         if (isNewSelection) {
             hierarchySlider.setHierarchy(pickHelper.getSelectableAncestorChain(mesh));
-            if (lastTapPoint) selectionPulse.play(lastTapPoint.x, lastTapPoint.y);
         }
         tutorialEvents.emit({ kind: 'part-picked' });
     } else {
@@ -900,6 +867,18 @@ function togglePiece(mesh: THREE.Mesh | null): void {
 function clearSelection(): void {
     pickHelper.clearSelection();
     syncState();
+}
+
+function toggleClipping(): void {
+    if (clippingPanel.visible) {
+        clippingPanel.hide();
+        clippingController.disable();
+        uiManager.setClippingActive(false);
+    } else {
+        clippingPanel.show();
+        clippingController.enable();
+        uiManager.setClippingActive(true);
+    }
 }
 
 /**
@@ -927,23 +906,13 @@ function hidePiece(mesh: THREE.Mesh): void {
 }
 
 // -----------------------------------------------------------------------------
-// Exploded view: hold, then slide up / down (Scene and Selection)
+// Exploded view: hold, then slide up / down
 // -----------------------------------------------------------------------------
 
 /** Share of the screen height a slide covers from assembled to fully exploded. */
-const EXPLODE_SLIDE_FRACTION = 0.24;
-/**
- * Factor an assembled model eases open to as soon as the hold fires (a
- * tenth of the gauge): the parts visibly part, so the user knows the slide
- * will work.
- */
-const EXPLODE_NUDGE_FACTOR = 0.15;
-/** A slide shorter than this is finger jitter: releasing undoes the nudge. */
-const EXPLODE_SLIDE_MIN_PX = 10;
+const EXPLODE_SLIDE_FRACTION = 0.4;
 
 let explodeModels: THREE.Object3D[] = [];
-/** Whether the finger has slid since the hold fired. */
-let explodeSlid = false;
 
 /** The models holding the selection, in placement order. */
 function selectionModels(): THREE.Object3D[] {
@@ -955,34 +924,24 @@ function selectionModels(): THREE.Object3D[] {
     return [...models];
 }
 
-function beginExplode(models: THREE.Object3D[], x: number, y: number): void {
-    explodeModels = models;
+function beginExplode(x: number, y: number): void {
+    explodeModels = selectionModels();
     if (explodeModels.length === 0) {
         explodeGauge.hide();
         return;
     }
 
-    explodeSlid = false;
-    explodeController.beginGesture(explodeModels, EXPLODE_NUDGE_FACTOR);
+    explodeController.beginGesture(explodeModels);
     navigator.vibrate?.(10);
     explodeGauge.showActive(x, y, explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
 }
 
 function updateExplode(dy: number): void {
     if (explodeModels.length === 0) return;
-    if (Math.abs(dy) >= EXPLODE_SLIDE_MIN_PX) explodeSlid = true;
 
     const delta = (-dy / (window.innerHeight * EXPLODE_SLIDE_FRACTION)) * MAX_EXPLODE_FACTOR;
     explodeController.updateGesture(delta);
     explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
-}
-
-function endExplode(): void {
-    explodeGauge.hide();
-    if (explodeModels.length === 0) return;
-
-    explodeController.endGesture(explodeSlid);
-    explodeModels = [];
 }
 
 // -----------------------------------------------------------------------------
@@ -1336,14 +1295,7 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     perf.frame(_timestamp);
     devTick?.();
 
-    const frameMs = lastFrameTime === null ? 0 : _timestamp - lastFrameTime;
-    hiddenParts.tick(frameMs);
-    if (explodeController.isAnimating) {
-        explodeController.tick(frameMs);
-        if (explodeModels.length > 0) {
-            explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
-        }
-    }
+    hiddenParts.tick(lastFrameTime === null ? 0 : _timestamp - lastFrameTime);
     lastFrameTime = _timestamp;
 
     if (isDevMode && spatialMappingOverlay) {
@@ -1406,11 +1358,15 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
             } else if (pose && placementArmed && previewModel) {
                 const inRange = placementOverlay.updateReticle(posePosition, poseRotation, xrRig);
 
+                // Feed the hit-test point into the surface painter so the
+                // user "paints" the surface as they scan with the phone.
                 surfacePainter.addPoint(posePosition);
 
+                // Snap to nearest painted height level (floor / table / …).
                 const snappedPosition = surfacePainter.snapToSurface(posePosition);
 
                 previewModel.userData.physicalPosition = snappedPosition.clone();
+                previewModel.userData.physicalRotation = poseRotation.clone();
                 previewModel.userData.placementAllowed = inRange;
 
                 // Show the ghost preview only when placement is valid.
@@ -1418,7 +1374,9 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
 
                 if (inRange) {
                     // Map the real hit pose through the rig (scale and rotation)
-                    realToScene(xrRig, snappedPosition, poseRotation, previewModel.position, previewModel.quaternion);                    // Set scale from currentScaleMatrix (auto-fit scale)
+                    realToScene(xrRig, snappedPosition, poseRotation, previewModel.position, previewModel.quaternion);
+
+                    // Set scale from currentScaleMatrix (auto-fit scale)
                     const modelScale = new THREE.Vector3();
                     const modelRot = new THREE.Quaternion();
                     const modelPos = new THREE.Vector3();
@@ -1438,8 +1396,8 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         if (referenceSpace) {
             planeDetector.update(frame, referenceSpace);
         }
-        surfacePainter.update();
 
+        surfacePainter.update();
     }
     if (placementDebug) {
         updatePlacementDebug();
@@ -1457,61 +1415,10 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         measureOverlay.update(measureTool.target, measureTool.nextEnd);
         uiManager.setMeasureCanAdd(measureTool.target !== null);
     }
-    updateMiniMap();
 
     if (uiManager.showPickingColors) {
         pickHelper.renderPickingDebug(renderer, scene, camera);
     } else {
         renderer.render(scene, camera);
     }
-}
-
-const miniMapFrustum = new THREE.Frustum();
-const miniMapProjScreen = new THREE.Matrix4();
-const miniMapInvRig = new THREE.Matrix4();
-const miniMapBox = new THREE.Box3();
-const miniMapVec = new THREE.Vector3();
-const miniMapCamPos = new THREE.Vector3();
-const miniMapCamDir = new THREE.Vector3();
-const MINI_MAP_ZERO: MiniMapPoint = { x: 0, z: 0 };
-
-function updateMiniMap(): void {
-    if (!spatialMappingOverlay.isComplete) {
-        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
-        return;
-    }
-
-    const cam = viewCamera();
-    cam.updateMatrixWorld();
-    xrRig.updateMatrixWorld();
-    miniMapProjScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
-    miniMapFrustum.setFromProjectionMatrix(miniMapProjScreen);
-    miniMapInvRig.copy(xrRig.matrixWorld).invert();
-
-    const offscreenModels: MiniMapPoint[] = [];
-    for (const model of allModels()) {
-        if (!isShown(model)) continue;
-        miniMapBox.setFromObject(model);
-        if (miniMapBox.isEmpty()) continue;
-        if (miniMapFrustum.intersectsBox(miniMapBox)) {
-            miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
-            return;
-        }
-        miniMapBox.getCenter(miniMapVec).applyMatrix4(miniMapInvRig);
-        offscreenModels.push({ x: miniMapVec.x, z: miniMapVec.z });
-    }
-
-    if (offscreenModels.length === 0) {
-        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
-        return;
-    }
-
-    cam.getWorldPosition(miniMapCamPos).applyMatrix4(miniMapInvRig);
-    cam.getWorldDirection(miniMapCamDir).transformDirection(miniMapInvRig);
-    miniMapOverlay.update(
-        true,
-        { x: miniMapCamPos.x, z: miniMapCamPos.z },
-        { x: miniMapCamDir.x, z: miniMapCamDir.z },
-        offscreenModels,
-    );
 }
