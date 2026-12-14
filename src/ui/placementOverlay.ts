@@ -82,13 +82,16 @@ export class PlacementOverlay {
     /**
      * Updates reticle position and colour each frame. The pose is real-world
      * (hit-test); the rig maps it into the rotated / rescaled scene.
+     * @param devicePosition where the device is, real-world too: the range is
+     *   measured from it, not from where the session started.
      * @param pending true while surface mapping is still stabilizing: the
      *   reticle pulses in white, and pops when it then locks onto the surface.
-     * @returns true when the position is within MAX_PLACEMENT_DISTANCE.
+     * @returns true when the position is within MAX_PLACEMENT_DISTANCE of the device.
      */
     public updateReticle(
         posePosition: THREE.Vector3,
         poseRotation: THREE.Quaternion,
+        devicePosition: THREE.Vector3,
         xrRig: THREE.Object3D,
         pending = false
     ): boolean {
@@ -101,7 +104,7 @@ export class PlacementOverlay {
         }
         this.wasPending = pending;
 
-        const inRange = posePosition.length() <= MAX_PLACEMENT_DISTANCE;
+        const inRange = posePosition.distanceTo(devicePosition) <= MAX_PLACEMENT_DISTANCE;
         if (pending) {
             const pulse = 0.5 + 0.5 * Math.sin((now / PENDING_PULSE_MS) * Math.PI * 2);
             this.ringMat.color.setHex(COLOR_PENDING);

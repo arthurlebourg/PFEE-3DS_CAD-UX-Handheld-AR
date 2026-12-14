@@ -44,7 +44,7 @@ export function setupDevMode(
     font: 12px monospace; padding: 8px 12px;
     border-radius: 4px; pointer-events: none; z-index: 999;
   `;
-  hud.textContent = '⚙ DEV MODE';
+  hud.textContent = '⚙ DEV MODE (H: next hint)';
   document.body.appendChild(hud);
   addFovControl(camera);
     return () => controls.update();

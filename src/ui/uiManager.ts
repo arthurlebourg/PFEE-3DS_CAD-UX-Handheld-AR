@@ -66,6 +66,8 @@ export class UIManager {
     private btnReset = document.createElement('button');
     private btnModel = document.createElement('button');
     private btnHelp = document.createElement('button');
+    /** Unread notifications (hints and alerts) waiting behind the ?. */
+    private helpBadge = document.createElement('span');
     private btnExit = document.createElement('button');
     private exitModal = document.createElement('div');
     private readonly modelPicker: ModelPicker;
@@ -163,6 +165,9 @@ export class UIManager {
         this.btnHelp.className = 'ar-help-btn';
         this.btnHelp.innerHTML = `<i data-lucide="circle-question-mark"></i>`;
         this.btnHelp.setAttribute('aria-label', 'Help: gestures');
+        this.helpBadge.className = 'ar-help-badge';
+        this.helpBadge.setAttribute('aria-hidden', 'true');
+        this.btnHelp.appendChild(this.helpBadge);
 
         // Toolbar: selection actions, plus "Show all" while pieces are hidden
         this.toolbar.className = 'ar-toolbar';
@@ -339,6 +344,38 @@ export class UIManager {
     public setMoving(moving: boolean): void {
         this.moving = moving;
         this.updateUI();
+    }
+
+    /** Shows how many hints and alerts wait unread behind the ? (0 hides the badge). */
+    public setHelpBadge(count: number): void {
+        this.helpBadge.textContent = count > 9 ? '9+' : String(count);
+        this.helpBadge.classList.toggle('visible', count > 0);
+        this.btnHelp.setAttribute(
+            'aria-label',
+            count > 0 ? `Help: gestures (${String(count)} new notifications)` : 'Help: gestures',
+        );
+    }
+
+    /**
+     * The ? swallows a hint that folded into it: a short bounce, the icon
+     * flashing orange and an orange ripple, so the user sees where hints go.
+     * Skipped while the button is hidden or with reduced motion.
+     */
+    public pulseHelp(): void {
+        if (!this.btnHelp.classList.contains('visible')) return;
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+        // The button's own drop shadow, kept under the ripple.
+        const shadow = '0 8px 32px 0 rgba(0, 0, 0, 0.3)';
+        this.btnHelp.animate(
+            [
+                { transform: 'scale(1)', color: 'rgba(255, 255, 255, 0.85)', boxShadow: `${shadow}, 0 0 0 0 rgba(255, 165, 0, 0.7)` },
+                { transform: 'scale(1.18)', color: '#ffa500', boxShadow: `${shadow}, 0 0 0 6px rgba(255, 165, 0, 0.45)`, offset: 0.3 },
+                { transform: 'scale(0.95)', color: '#ffa500', boxShadow: `${shadow}, 0 0 0 12px rgba(255, 165, 0, 0.15)`, offset: 0.6 },
+                { transform: 'scale(1)', color: 'rgba(255, 255, 255, 0.85)', boxShadow: `${shadow}, 0 0 0 16px rgba(255, 165, 0, 0)` },
+            ],
+            { duration: 480, easing: 'ease-out' },
+        );
     }
 
     /**
@@ -612,6 +649,28 @@ export class UIManager {
             .ar-exit-btn:active { transform: scale(0.92); }
             .ar-help-btn svg,
             .ar-exit-btn svg { width: 22px; height: 22px; }
+
+            .ar-help-badge {
+                position: absolute;
+                top: -4px;
+                right: -4px;
+                display: none;
+                min-width: 18px;
+                height: 18px;
+                padding: 0 5px;
+                box-sizing: border-box;
+                border-radius: 9px;
+                background: #ffa500;
+                color: #141418;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                font-size: 11px;
+                font-weight: 700;
+                line-height: 18px;
+                text-align: center;
+                pointer-events: none;
+            }
+
+            .ar-help-badge.visible { display: block; }
 
             .ar-toolbar {
                 position: absolute;

@@ -4,6 +4,7 @@ import { CheatSheet } from './cheatSheet.js';
 import type { TutorialEvent, TutorialEventBus } from './tutorialEvents.js';
 import { TutorialOverlay } from './tutorialOverlay.js';
 import type { StepProgress, TutorialStep } from './tutorialSteps.js';
+import type { StoredHint } from '../ui/hintInbox.js';
 import { TUTORIAL_STEPS } from './tutorialSteps.js';
 
 /** Versioned: changing a gesture can deliberately re-onboard everyone. */
@@ -27,6 +28,8 @@ export interface TutorialManagerDeps {
     onDismiss?: () => void;
     /** Dev mode has no hit-testing, so AR-only steps are unreachable there. */
     isDevMode?: boolean;
+    /** The session's hints and alerts, listed first in the cheat sheet. */
+    recentHints?: () => readonly StoredHint[];
 }
 
 /** Steps are matched against a blank progress to test them out of order. */
@@ -84,7 +87,7 @@ export class TutorialManager {
             deps.spotlightRect,
         );
 
-        this.cheatSheet = new CheatSheet(() => this.replay());
+        this.cheatSheet = new CheatSheet(() => this.replay(), deps.recentHints);
     }
 
     public get isRunning(): boolean {

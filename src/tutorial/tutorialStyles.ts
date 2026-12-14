@@ -304,6 +304,22 @@ export function injectTutorialStyles(): void {
 
             .ar-cs-foot { margin-top: 20px; display: flex; justify-content: center; }
 
+            /* Same disc as on the toast (.ar-hint-icon, in hintToast.ts), in the glyphs' column. */
+            .ar-cs-note .ar-hint-icon { flex-basis: 34px; width: 34px; height: 34px; }
+            .ar-cs-note-body { flex: 1; min-width: 0; }
+            .ar-cs-note-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+            .ar-cs-note-time { flex: none; font-size: 11px; color: rgba(255, 255, 255, 0.4); }
+
+            .ar-cs-note.unread .ar-cs-note-time::after {
+                content: '';
+                display: inline-block;
+                width: 7px;
+                height: 7px;
+                margin-left: 6px;
+                border-radius: 50%;
+                background: #ffa500;
+            }
+
             ${GLYPH_STYLES}
     `;
 

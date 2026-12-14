@@ -2,6 +2,8 @@ import type { ModeName } from '../modes/interactionMode.js';
 import type { GlyphName } from './gestureGlyphs.js';
 import { glyphSvg } from './gestureGlyphs.js';
 import { injectTutorialStyles } from './tutorialStyles.js';
+import { createHintIcon } from '../ui/hintIcon.js';
+import type { StoredHint } from '../ui/hintInbox.js';
 
 interface CheatItem {
     glyph: GlyphName;
@@ -143,13 +145,16 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
  */
 export class CheatSheet {
     private readonly onReplay: () => void;
+    /** The session's hints and alerts, newest first, listed above the gestures. */
+    private readonly recent?: () => readonly StoredHint[];
 
     private root = document.createElement('div');
     private card = document.createElement('div');
     private isOpen = false;
 
-    constructor(onReplay: () => void) {
+    constructor(onReplay: () => void, recent?: () => readonly StoredHint[]) {
         this.onReplay = onReplay;
+        this.recent = recent;
 
         injectTutorialStyles();
 
@@ -201,6 +206,7 @@ export class CheatSheet {
             <div class="ar-cs-head">
                 <div class="ar-cs-title">Help & Gestures</div>
             </div>
+            ${this.renderRecent()}
             ${ordered.map((name) => this.renderSection(name)).join('')}
         `;
 
@@ -223,6 +229,35 @@ export class CheatSheet {
         foot.className = 'ar-cs-foot';
         foot.appendChild(replay);
         this.card.appendChild(foot);
+    }
+
+    /** The notifications: the hints and alerts that went into the ?, unread ones marked. */
+    private renderRecent(): string {
+        const entries = this.recent?.() ?? [];
+        if (entries.length === 0) return '';
+
+        const now = Date.now();
+        const rows = entries
+            .map(
+                (entry) => `
+                <div class="ar-cs-row ar-cs-note${entry.read ? '' : ' unread'}">
+                    <div class="ar-hint-icon ${entry.kind}">${createHintIcon(entry.message.icon).outerHTML}</div>
+                    <div class="ar-cs-note-body">
+                        <div class="ar-cs-note-head">
+                            <div class="ar-cs-item-title">${escapeHtml(entry.message.title)}</div>
+                            <div class="ar-cs-note-time">${formatAge(now - entry.time)}</div>
+                        </div>
+                        <div class="ar-cs-item-desc">${escapeHtml(entry.message.text)}</div>
+                    </div>
+                </div>`,
+            )
+            .join('');
+
+        return `
+            <div class="ar-cs-section" data-section="recent">
+                <div class="ar-cs-section-title">Recent tips &amp; alerts</div>
+                ${rows}
+            </div>`;
     }
 
     private renderSection(section: SectionName): string {
@@ -253,4 +288,20 @@ export class CheatSheet {
             callback();
         });
     }
+}
+
+function escapeHtml(text: string): string {
+    return text
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+/** "just now", "5 min ago", then the clock time. */
+function formatAge(ms: number): string {
+    const minutes = Math.floor(ms / 60000);
+    if (minutes < 1) return 'just now';
+    if (minutes < 60) return `${String(minutes)} min ago`;
+    return new Date(Date.now() - ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
