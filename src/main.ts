@@ -8,6 +8,7 @@ import { UIManager } from './ui/uiManager.js';
 import { PerfProbe } from './ui/perf.js';
 import { PickHelper } from './scene/picking.js';
 import { SceneRotator, realToScene } from './scene/sceneRotator.js';
+import { AnchorTracker } from './scene/anchorTracker.js';
 import { ShadowSystem } from './scene/shadowSystem.js';
 import type { ShadowSurfacePose } from './scene/shadowSystem.js';
 import { GestureRecognizer, HOLD_DELAY_MS } from './input/gestureRecognizer.js';
@@ -31,8 +32,11 @@ import { TIPS } from './ui/hintMessages.js';
 import { ALERTS, HelpMonitor, offscreenAlert } from './help/helpMonitor.js';
 import type { TrackingState } from './help/helpMonitor.js';
 import { ExplodeGauge } from './ui/explodeGauge.js';
+import { ScaleIndicator } from './ui/scaleIndicator.js';
+import { SelectionPulse } from './ui/selectionPulse.js';
 import { TrashZone } from './ui/trashZone.js';
 import { MeasureOverlay } from './ui/measureOverlay.js';
+import { MiniMapOverlay, type MiniMapPoint } from './ui/miniMapOverlay.js';
 import { buildAssemblyTree, pieceMeshes, pieceOf } from './scene/assemblyTree.js';
 
 const modules = import.meta.glob('../assets/*.glb', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
@@ -94,8 +98,11 @@ let helpMonitor: HelpMonitor;
 /** Whether the last frame's hit test found a surface, to tell why a placement tap failed. */
 let surfaceInView = false;
 let explodeGauge: ExplodeGauge;
+let scaleIndicator: ScaleIndicator;
+let selectionPulse: SelectionPulse;
 let trashZone: TrashZone;
 let measureOverlay: MeasureOverlay;
+let miniMapOverlay: MiniMapOverlay;
 /** Previous animation-loop timestamp, to advance the fades. */
 let lastFrameTime: number | null = null;
 
@@ -134,6 +141,13 @@ const placementDebug = new URLSearchParams(window.location.search).get('placemen
 let debugHitAxes: THREE.AxesHelper | null = null;
 /** Per placed model: a frame tracking its matrixWorld (holding its local box) and its origin axes. */
 const debugModelHelpers = new Map<THREE.Object3D, { frame: THREE.Group; axes: THREE.AxesHelper }>();
+
+/**
+ * Placed models follow WebXR anchors, so they stay on the table while the
+ * device refines its map. ?anchors=0 turns that off, to compare on device.
+ */
+const anchorsEnabled = new URLSearchParams(window.location.search).get('anchors') !== '0';
+const anchorTracker = new AnchorTracker();
 
 init();
 
@@ -266,10 +280,16 @@ function init(): void {
 
     explodeGauge = new ExplodeGauge(HOLD_DELAY_MS);
     explodeGauge.attach(document.body);
+    scaleIndicator = new ScaleIndicator();
+    scaleIndicator.attach(document.body);
+    selectionPulse = new SelectionPulse();
+    selectionPulse.attach(document.body);
     trashZone = new TrashZone();
     trashZone.attach(document.body);
     measureOverlay = new MeasureOverlay();
     measureOverlay.attach(document.body);
+    miniMapOverlay = new MiniMapOverlay(isDevMode);
+    miniMapOverlay.attach(document.body);
 
     measureTool = new MeasureTool(xrRig, {
         probeModel: () => modelPointAtCenter(),
@@ -314,6 +334,15 @@ function init(): void {
             if ((placedModels.length > 0 || isDevMode) && Math.abs(perceived - 1) > 0.1) {
                 hintToast.markSeen('view-gestures');
             }
+        },
+        onZoom: (perceived, snapped) => {
+            scaleIndicator.show(perceived, snapped);
+        },
+        onSnap: () => {
+            navigator.vibrate?.(10);
+        },
+        onZoomEnd: () => {
+            scaleIndicator.release();
         },
         beginSceneRotation: () => {
             gestureYaw = 0;
@@ -369,10 +398,35 @@ function init(): void {
         },
     });
 
-    const pickMesh = (inputSource?: XRInputSource) => pickHelper.pickXR(inputSource, renderer, scene, perf);
+    const pickMesh = (inputSource?: XRInputSource) => {
+        lastTapPoint = tapPointOf(inputSource);
+        return pickHelper.pickXR(inputSource, renderer, scene, perf);
+    };
+
+    // Hold-and-slide explode, shared by Scene and Selection; each state
+    // decides which models the hold explodes.
+    const explodeDeps = {
+        showHoldPending: (x: number, y: number) => {
+            explodeGauge.showPending(x, y);
+        },
+        hideHoldFeedback: () => {
+            explodeGauge.hide();
+        },
+        updateExplode: (dy: number) => {
+            updateExplode(dy);
+        },
+        endExplode: () => {
+            endExplode();
+        },
+    };
 
     sceneMode = new SceneMode({
         view,
+        ...explodeDeps,
+        beginExplode: (x, y) => {
+            const model = movableModelAt(x, y);
+            beginExplode(model ? [model] : allModels(), x, y);
+        },
         placeModel: () => {
             if (!spatialMappingOverlay.isComplete) {
                 return false;
@@ -425,22 +479,13 @@ function init(): void {
         hidePiece: (mesh) => {
             hidePiece(mesh);
         },
-        showHoldPending: (x, y) => {
-            explodeGauge.showPending(x, y);
-        },
-        hideHoldFeedback: () => {
-            explodeGauge.hide();
-        },
+        ...explodeDeps,
         beginExplode: (x, y) => {
-            beginExplode(x, y);
-        },
-        updateExplode: (dy) => {
-            updateExplode(dy);
+            beginExplode(selectionModels(), x, y);
         },
         endExplode: () => {
             const exploded = explodeModels.some((model) => explodeController.getFactor(model) > 0.1);
-            explodeController.endGesture();
-            explodeGauge.hide();
+            endExplode();
             if (exploded) {
                 hintToast.show('selection-hide', TIPS['selection-hide']);
             }
@@ -506,7 +551,7 @@ function init(): void {
     } else {
         const arButtonOptions = {
             requiredFeatures: ['hit-test'],
-            optionalFeatures: ['dom-overlay'],
+            optionalFeatures: anchorsEnabled ? ['dom-overlay', 'anchors'] : ['dom-overlay'],
             domOverlay: { root: document.body },
         };
         const button = ARButton.createButton(renderer, arButtonOptions);
@@ -530,7 +575,9 @@ function init(): void {
             placementOverlay.setVisible(false);
             hintToast.hide();
             explodeGauge.hide();
+            scaleIndicator.hide();
             measureTool.setVisible(false);
+            anchorTracker.clear();
             clearSelection();
             modeManager.setMode('scene');
         });
@@ -827,6 +874,7 @@ function placeModel(): void {
 
     // The invisible receiver lies on the exact real surface used for placement.
     shadowSystem.registerModel(model, shadowSurfacePose(model));
+    anchorModel(model);
 
     historyManager.push({
         description: 'Place model',
@@ -857,6 +905,7 @@ function findRootPlacedModel(object: THREE.Object3D): THREE.Object3D | null {
 function removeModel(model: THREE.Object3D): void {
     pickHelper.removeModel(model);
     shadowSystem.unregisterModel(model);
+    anchorTracker.release(model);
     scene.remove(model);
 
     const index = placedModels.indexOf(model);
@@ -875,6 +924,47 @@ function restoreModel(model: THREE.Object3D, index: number): void {
     placedModels.splice(Math.min(index, placedModels.length), 0, model);
     pickHelper.registerModel(model);
     shadowSystem.registerModel(model, shadowSurfacePose(model));
+    anchorModel(model);
+}
+
+/**
+ * Anchors a placed model on the real surface pose it stands on. Called
+ * whenever that pose is set on purpose (placed, restored, moved), not while
+ * a drag is still moving it.
+ */
+function anchorModel(model: THREE.Object3D): void {
+    if (!anchorsEnabled) return;
+    const { surfacePosition, surfaceRotation } = model.userData as PhysicalPose;
+    if (!surfacePosition || !surfaceRotation) return;
+    anchorTracker.request(model, surfacePosition, surfaceRotation);
+}
+
+/**
+ * Moves a placed model by an anchor correction: `delta` takes the real
+ * surface it stands on from its old pose to its new one. The surface pose is
+ * real, so it takes delta directly; the unit-scale scene pose sits behind
+ * the scene rotation T (real = T * scene), so it takes T^-1 * delta * T, and
+ * the model stays put relative to the table whatever the view rotation.
+ */
+function applyAnchorCorrection(model: THREE.Object3D, delta: THREE.Matrix4): void {
+    // A drag owns the pose; the model is re-anchored where it is dropped.
+    if (move?.model === model) return;
+
+    const pose = model.userData as PhysicalPose;
+    if (!pose.physicalPosition || !pose.physicalRotation || !pose.surfacePosition || !pose.surfaceRotation) return;
+
+    const deltaRotation = new THREE.Quaternion().setFromRotationMatrix(delta);
+    pose.surfacePosition.applyMatrix4(delta);
+    pose.surfaceRotation.premultiply(deltaRotation);
+
+    const { orientation, offset } = sceneRotator.getTransform();
+    const sceneToRealUnit = new THREE.Matrix4().compose(offset, orientation, new THREE.Vector3(1, 1, 1));
+    const sceneDelta = sceneToRealUnit.clone().invert().multiply(delta).multiply(sceneToRealUnit);
+    pose.physicalPosition.applyMatrix4(sceneDelta);
+    pose.physicalRotation.premultiply(new THREE.Quaternion().setFromRotationMatrix(sceneDelta)).normalize();
+
+    model.quaternion.copy(pose.physicalRotation);
+    syncModelPosition(model);
 }
 
 /** Deletes a placed model (dropped on the trash), as one undoable step. */
@@ -916,6 +1006,19 @@ function syncState(): void {
     modeManager.setMode(selecting ? 'selection' : 'scene');
 }
 
+/** Where the last pick happened, in CSS pixels, for the selection pulse. */
+let lastTapPoint: { x: number; y: number } | null = null;
+
+/** CSS-pixel point of an XR screen tap (its axes run -1..1, Y down). */
+function tapPointOf(inputSource?: XRInputSource): { x: number; y: number } | null {
+    const axes = inputSource?.gamepad?.axes;
+    if (inputSource?.targetRayMode !== 'screen' || !axes || axes.length < 2) return null;
+    return {
+        x: (axes[0] * 0.5 + 0.5) * window.innerWidth,
+        y: (axes[1] * 0.5 + 0.5) * window.innerHeight,
+    };
+}
+
 /** The piece the last tap dropped from the selection, for a double tap on it. */
 let justDeselected: THREE.Mesh[] = [];
 
@@ -935,6 +1038,7 @@ function togglePiece(mesh: THREE.Mesh | null): void {
         }
         pickHelper.handleMeshSelection(mesh);
         if (isNewSelection) {
+            if (lastTapPoint) selectionPulse.play(lastTapPoint.x, lastTapPoint.y);
             const chain = pickHelper.getSelectableAncestorChain(mesh);
             hierarchySlider.setHierarchy(chain);
             const shown = chain.length >= 2
@@ -986,13 +1090,23 @@ function hidePiece(mesh: THREE.Mesh): void {
 }
 
 // -----------------------------------------------------------------------------
-// Exploded view: hold, then slide up / down
+// Exploded view: hold, then slide up / down (Scene and Selection)
 // -----------------------------------------------------------------------------
 
 /** Share of the screen height a slide covers from assembled to fully exploded. */
-const EXPLODE_SLIDE_FRACTION = 0.4;
+const EXPLODE_SLIDE_FRACTION = 0.24;
+/**
+ * Factor an assembled model eases open to as soon as the hold fires (a
+ * tenth of the gauge): the parts visibly part, so the user knows the slide
+ * will work.
+ */
+const EXPLODE_NUDGE_FACTOR = 0.15;
+/** A slide shorter than this is finger jitter: releasing undoes the nudge. */
+const EXPLODE_SLIDE_MIN_PX = 10;
 
 let explodeModels: THREE.Object3D[] = [];
+/** Whether the finger has slid since the hold fired. */
+let explodeSlid = false;
 
 /** The models holding the selection, in placement order. */
 function selectionModels(): THREE.Object3D[] {
@@ -1004,24 +1118,34 @@ function selectionModels(): THREE.Object3D[] {
     return [...models];
 }
 
-function beginExplode(x: number, y: number): void {
-    explodeModels = selectionModels();
+function beginExplode(models: THREE.Object3D[], x: number, y: number): void {
+    explodeModels = models;
     if (explodeModels.length === 0) {
         explodeGauge.hide();
         return;
     }
 
-    explodeController.beginGesture(explodeModels);
+    explodeSlid = false;
+    explodeController.beginGesture(explodeModels, EXPLODE_NUDGE_FACTOR);
     navigator.vibrate?.(10);
     explodeGauge.showActive(x, y, explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
 }
 
 function updateExplode(dy: number): void {
     if (explodeModels.length === 0) return;
+    if (Math.abs(dy) >= EXPLODE_SLIDE_MIN_PX) explodeSlid = true;
 
     const delta = (-dy / (window.innerHeight * EXPLODE_SLIDE_FRACTION)) * MAX_EXPLODE_FACTOR;
     explodeController.updateGesture(delta);
     explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+}
+
+function endExplode(): void {
+    explodeGauge.hide();
+    if (explodeModels.length === 0) return;
+
+    explodeController.endGesture(explodeSlid);
+    explodeModels = [];
 }
 
 // -----------------------------------------------------------------------------
@@ -1180,15 +1304,18 @@ function endMove(x: number, y: number): void {
 
     if (endSurface.distanceTo(startSurface) < 0.001) return;
 
+    anchorModel(model);
     tutorialEvents.emit({ kind: 'model-moved' });
     hintToast.show('view-gestures', TIPS['view-gestures']);
     historyManager.push({
         description: 'Move model',
         undo: () => {
             setModelPlacement(model, startPhysical, startSurface);
+            anchorModel(model);
         },
         redo: () => {
             setModelPlacement(model, endPhysical, endSurface);
+            anchorModel(model);
         },
     });
 }
@@ -1377,7 +1504,14 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
     perf.frame(_timestamp);
     devTick?.();
 
-    hiddenParts.tick(lastFrameTime === null ? 0 : _timestamp - lastFrameTime);
+    const frameMs = lastFrameTime === null ? 0 : _timestamp - lastFrameTime;
+    hiddenParts.tick(frameMs);
+    if (explodeController.isAnimating) {
+        explodeController.tick(frameMs);
+        if (explodeModels.length > 0) {
+            explodeGauge.setValue(explodeController.getFactor(explodeModels[0]) / MAX_EXPLODE_FACTOR);
+        }
+    }
     lastFrameTime = _timestamp;
 
     if (isDevMode && spatialMappingOverlay) {
@@ -1480,6 +1614,10 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         if (referenceSpace && spatialMappingOverlay) {
             spatialMappingOverlay.updateWebXR(hasSurface);
         }
+
+        if (referenceSpace && anchorsEnabled) {
+            anchorTracker.update(frame, referenceSpace, applyAnchorCorrection);
+        }
     }
 
     helpMonitor.tick({
@@ -1508,10 +1646,61 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
         measureOverlay.update(measureTool.target, measureTool.nextEnd);
         uiManager.setMeasureCanAdd(measureTool.target !== null);
     }
+    updateMiniMap();
 
     if (uiManager.showPickingColors) {
         pickHelper.renderPickingDebug(renderer, scene, camera);
     } else {
         renderer.render(scene, camera);
     }
+}
+
+const miniMapFrustum = new THREE.Frustum();
+const miniMapProjScreen = new THREE.Matrix4();
+const miniMapInvRig = new THREE.Matrix4();
+const miniMapBox = new THREE.Box3();
+const miniMapVec = new THREE.Vector3();
+const miniMapCamPos = new THREE.Vector3();
+const miniMapCamDir = new THREE.Vector3();
+const MINI_MAP_ZERO: MiniMapPoint = { x: 0, z: 0 };
+
+function updateMiniMap(): void {
+    if (!spatialMappingOverlay.isComplete) {
+        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+        return;
+    }
+
+    const cam = viewCamera();
+    cam.updateMatrixWorld();
+    xrRig.updateMatrixWorld();
+    miniMapProjScreen.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    miniMapFrustum.setFromProjectionMatrix(miniMapProjScreen);
+    miniMapInvRig.copy(xrRig.matrixWorld).invert();
+
+    const offscreenModels: MiniMapPoint[] = [];
+    for (const model of allModels()) {
+        if (!isShown(model)) continue;
+        miniMapBox.setFromObject(model);
+        if (miniMapBox.isEmpty()) continue;
+        if (miniMapFrustum.intersectsBox(miniMapBox)) {
+            miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+            return;
+        }
+        miniMapBox.getCenter(miniMapVec).applyMatrix4(miniMapInvRig);
+        offscreenModels.push({ x: miniMapVec.x, z: miniMapVec.z });
+    }
+
+    if (offscreenModels.length === 0) {
+        miniMapOverlay.update(false, MINI_MAP_ZERO, MINI_MAP_ZERO, []);
+        return;
+    }
+
+    cam.getWorldPosition(miniMapCamPos).applyMatrix4(miniMapInvRig);
+    cam.getWorldDirection(miniMapCamDir).transformDirection(miniMapInvRig);
+    miniMapOverlay.update(
+        true,
+        { x: miniMapCamPos.x, z: miniMapCamPos.z },
+        { x: miniMapCamDir.x, z: miniMapCamDir.z },
+        offscreenModels,
+    );
 }

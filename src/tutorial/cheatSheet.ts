@@ -36,7 +36,7 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         {
             glyph: 'pinch',
             title: 'Zoom / Scale',
-            description: 'Pinch or spread two fingers to adjust the scene size (10% to 1000%).',
+            description: 'Pinch or spread two fingers to adjust the scene size (10% to 1000%). It sticks at 100%, the size the model was placed at.',
         },
         {
             glyph: 'tilt',
@@ -66,6 +66,11 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
             description: 'Drag a finger on a model to move it on the surface. Release over the trash to delete it.',
         },
         {
+            glyph: 'hold-up',
+            title: 'Exploded view',
+            description: 'Hold for 0.4 s on a model (or on empty space for all of them), then drag up to separate parts, down to reassemble them.',
+        },
+        {
             glyph: 'ui-tap',
             title: 'Choose a model',
             description: 'Tap the "Models" button to open the 3D catalog.',
@@ -80,7 +85,7 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
         {
             glyph: 'hold-up',
             title: 'Exploded view',
-            description: 'Hold for ½ s, then drag up to separate parts, down to reassemble them.',
+            description: 'Hold for 0.4 s, then drag up to explode the models of the selected parts, down to reassemble them.',
         },
         {
             glyph: 'double-tap',

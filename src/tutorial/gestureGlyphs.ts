@@ -1,7 +1,7 @@
 /**
  * Animated gesture glyphs for the tutorial and the cheat sheet.
  *
- * Text cannot teach "twist two fingers" or "hold half a second, then slide"
+ * Text cannot teach "twist two fingers" or "hold a moment, then slide"
  * — the motion (or the wait) is the whole point of the gesture and prose
  * hides it. These loops show it.
  *

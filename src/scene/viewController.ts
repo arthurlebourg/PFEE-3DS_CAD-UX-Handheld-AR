@@ -14,11 +14,22 @@ export interface ViewControllerDeps {
     setSceneTransform(transform: SceneTransform): void;
     /** Pushes an undoable action to the history. */
     onAction(action: HistoryAction): void;
+    /** A pinch changed the perceived scale; `snapped` while it sticks to 100%. */
+    onZoom?(perceived: number, snapped: boolean): void;
+    /** The scale just stuck to 100% (for a haptic tick). */
+    onSnap?(): void;
+    /** A pinch that zoomed has ended. */
+    onZoomEnd?(): void;
 }
 
 /** Perceived-scale bounds, matching the old slider's 10%–1000% range. */
 const MIN_PERCEIVED_SCALE = 0.1;
 const MAX_PERCEIVED_SCALE = 10;
+/**
+ * A pinch landing within this factor of 100% (here 95%–105%) sticks to
+ * exactly 100%, so the placement size can be found again without aiming.
+ */
+const SNAP_FACTOR = 1.05;
 /** Tilt per unit of normalized vertical drag: ~60% of the short screen edge tips the scene 90°. */
 const TILT_RAD_PER_DRAG = Math.PI / 2;
 
@@ -37,6 +48,9 @@ export class ViewController {
     private currentPerceivedScale = 1;
     private pinchStartPerceivedScale = 1;
     private pinchStartTransform: SceneTransform | null = null;
+    /** Whether the current pinch has zoomed, and whether it sits on the 100% snap. */
+    private zoomed = false;
+    private snapped = false;
 
     constructor(deps: ViewControllerDeps) {
         this.deps = deps;
@@ -63,18 +77,28 @@ export class ViewController {
 
     public onPinchStart(): void {
         this.pinchStartPerceivedScale = this.committedPerceivedScale;
+        this.zoomed = false;
+        // Starting on 100% is already snapped: no tick until it leaves and comes back.
+        this.snapped = this.committedPerceivedScale === 1;
         this.pinchStartTransform = this.deps.getSceneTransform();
         this.deps.beginSceneRotation();
     }
 
     public onPinchMove(pinch: PinchState): void {
         if (pinch.zoomRatio !== 1) {
-            this.currentPerceivedScale = clamp(
+            const scale = clamp(
                 this.committedPerceivedScale * pinch.zoomRatio,
                 MIN_PERCEIVED_SCALE,
                 MAX_PERCEIVED_SCALE,
             );
+            const snapped = scale < SNAP_FACTOR && scale > 1 / SNAP_FACTOR;
+            if (snapped && !this.snapped) this.deps.onSnap?.();
+            this.snapped = snapped;
+            this.zoomed = true;
+
+            this.currentPerceivedScale = snapped ? 1 : scale;
             this.deps.onRigScale(1 / this.currentPerceivedScale);
+            this.deps.onZoom?.(this.currentPerceivedScale, snapped);
         }
 
         if (pinch.twist !== 0 || pinch.tilt !== 0) {
@@ -91,6 +115,8 @@ export class ViewController {
         const startTransform = this.pinchStartTransform;
         const endTransform = this.deps.getSceneTransform();
         this.pinchStartTransform = null;
+        if (this.zoomed) this.deps.onZoomEnd?.();
+        this.zoomed = false;
 
         const scaled = Math.abs(endScale - startScale) > 0.01;
         const rotated = startTransform !== null &&
