@@ -401,7 +401,6 @@ function init(): void {
 
     sectionPlane = new SectionPlane(scene, renderer);
     sectionMode = new SectionMode({
-        view,
         onEnter: () => {
             sectionPlane.start(allModels(), viewCamera());
         },

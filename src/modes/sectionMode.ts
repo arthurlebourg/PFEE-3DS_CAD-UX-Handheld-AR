@@ -1,8 +1,6 @@
 import type { InteractionMode, PinchState } from './interactionMode.js';
-import type { ViewController } from '../scene/viewController.js';
 
 interface SectionModeDeps {
-    view: ViewController;
     /** Shows the plane and starts cutting. */
     onEnter(): void;
     /** Removes the cut. */
@@ -21,7 +19,7 @@ interface SectionModeDeps {
  *
  * One finger pushes the plane along its normal. Two fingers turn it like the
  * scene elsewhere: twist around the vertical, slide up or down to tilt. The
- * pinch still zooms the scene.
+ * scale is locked meanwhile: the pinch does nothing.
  */
 export class SectionMode implements InteractionMode {
     public readonly name = 'section';
@@ -52,17 +50,10 @@ export class SectionMode implements InteractionMode {
     }
 
     public onPinchStart(): void {
-        this.deps.view.onPinchStart();
         this.deps.beginTurn();
     }
 
     public onPinchMove(pinch: PinchState): void {
-        // Twist and tilt turn the plane, not the scene; the zoom stays the scene's.
-        this.deps.view.onPinchMove({ ...pinch, twist: 0, tilt: 0 });
         this.deps.turnPlane(pinch.twist, pinch.tilt);
-    }
-
-    public onPinchEnd(): void {
-        this.deps.view.onPinchEnd();
     }
 }
