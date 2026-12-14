@@ -17,6 +17,7 @@ const SECTION_LABELS: Record<SectionName, string> = {
     scene: 'No selection',
     selection: 'With selection',
     measure: 'Measuring',
+    section: 'Section',
 };
 
 /**
@@ -138,6 +139,28 @@ const CHEATSHEET: Record<SectionName, CheatItem[]> = {
             description: 'Tap "Done" to go back. The ruler stays where it is in the room.',
         },
     ],
+    section: [
+        {
+            glyph: 'ui-tap',
+            title: 'Section',
+            description: 'With nothing selected, tap "Section": a plane cuts the models facing you.',
+        },
+        {
+            glyph: 'drag',
+            title: 'Move the plane',
+            description: 'Drag a finger up or down to push the plane deeper or pull it back.',
+        },
+        {
+            glyph: 'twist',
+            title: 'Turn the plane',
+            description: 'Twist two fingers to turn it around the vertical; drag two fingers up or down to tilt it.',
+        },
+        {
+            glyph: 'ui-tap',
+            title: 'Done',
+            description: 'Tap "Done" to go back. The cut goes away.',
+        },
+    ],
 };
 
 /**
@@ -196,11 +219,8 @@ export class CheatSheet {
     }
 
     private render(mode: ModeName): void {
-        const ordered: SectionName[] = mode === 'measure'
-            ? ['view', 'measure', 'scene', 'selection']
-            : mode === 'scene'
-                ? ['view', 'scene', 'selection', 'measure']
-                : ['view', 'selection', 'scene', 'measure'];
+        const others: SectionName[] = ['scene', 'selection', 'measure', 'section'];
+        const ordered: SectionName[] = ['view', mode, ...others.filter((name) => name !== mode)];
 
         this.card.innerHTML = `
             <div class="ar-cs-head">

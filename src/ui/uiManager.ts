@@ -1,4 +1,4 @@
-import { createIcons, Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal, Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check } from 'lucide';
+import { createIcons, Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal, Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check, Scissors } from 'lucide';
 import type { ModeName } from '../modes/interactionMode.js';
 import { ModelPicker } from './modelPicker.js';
 
@@ -17,8 +17,10 @@ export interface UIManagerCallbacks {
     onMeasure: () => void;
     /** Places the ruler's next end under the crosshair. */
     onMeasureAddPoint: () => void;
-    /** Leaves the Measure state, back to Scene. */
-    onMeasureDone: () => void;
+    /** Enters the Section state. */
+    onSection: () => void;
+    /** Leaves the Measure or Section state, back to Scene. */
+    onDone: () => void;
     /** Leaves the AR session. */
     onExit: () => void;
     /** Undo the last action. */
@@ -44,11 +46,12 @@ export type UITarget = 'models' | 'reset' | 'toolbar' | 'help';
  *
  * What shows follows the interaction state, never a mode button:
  *   - Scene (nothing selected): the quick column, bottom right, with
- *     Measure, Reset (the whole scene) and Models (the model picker).
+ *     Measure, Section, Reset (the whole scene) and Models (the model picker).
  *   - Selection: the toolbar, bottom centre, with Invert and Close; the
  *     quick column hides to free the view.
  *   - Measure: the toolbar with + (place the next ruler end, disabled while
  *     the crosshair is on nothing) and Done; the quick column hides.
+ *   - Section: the toolbar with Done only; gestures move the plane.
  *   - "Show all (n)" joins the toolbar in both states while pieces are
  *     hidden: a hidden piece can no longer be tapped to bring it back.
  * Always there: Quit and help (top left), Undo / Redo (top right).
@@ -63,6 +66,7 @@ export class UIManager {
 
     private quickContainer = document.createElement('div');
     private btnMeasure = document.createElement('button');
+    private btnSection = document.createElement('button');
     private btnReset = document.createElement('button');
     private btnModel = document.createElement('button');
     private btnHelp = document.createElement('button');
@@ -115,6 +119,10 @@ export class UIManager {
         this.btnMeasure.innerHTML = `<i data-lucide="ruler"></i>`;
         this.btnMeasure.setAttribute('aria-label', 'Measure');
 
+        this.btnSection.className = 'ar-quick-btn btn-section';
+        this.btnSection.innerHTML = `<i data-lucide="scissors"></i>`;
+        this.btnSection.setAttribute('aria-label', 'Section');
+
         this.btnReset.className = 'ar-quick-btn btn-reset';
         this.btnReset.innerHTML = `<i data-lucide="rotate-ccw"></i>`;
         this.btnReset.setAttribute('aria-label', 'Reset scene');
@@ -127,6 +135,7 @@ export class UIManager {
 
         this.quickContainer.append(
             this.quickItem(this.btnMeasure, 'Measure'),
+            this.quickItem(this.btnSection, 'Section'),
             this.quickItem(this.btnReset, 'Reset'),
             this.quickItem(this.btnModel, 'Models'),
         );
@@ -187,7 +196,7 @@ export class UIManager {
 
         this.btnDone.className = 'ar-tool-btn btn-done';
         this.btnDone.innerHTML = `<i data-lucide="check"></i><span>Done</span>`;
-        this.btnDone.setAttribute('aria-label', 'Stop measuring');
+        this.btnDone.setAttribute('aria-label', 'Done');
 
         this.toolbar.append(
             this.btnAddPoint, this.btnInvert, this.btnShowAll, this.btnClose, this.btnDone,
@@ -246,12 +255,13 @@ export class UIManager {
         this.addPointerDownListener(this.btnShowAll, () => this.callbacks.onShowAll());
         this.addPointerDownListener(this.btnClose,   () => this.callbacks.onCloseSelection());
         this.addPointerDownListener(this.btnMeasure, () => this.callbacks.onMeasure());
+        this.addPointerDownListener(this.btnSection, () => this.callbacks.onSection());
         this.addPointerDownListener(this.btnAddPoint, () => {
             if (!this.btnAddPoint.classList.contains('disabled')) {
                 this.callbacks.onMeasureAddPoint();
             }
         });
-        this.addPointerDownListener(this.btnDone,    () => this.callbacks.onMeasureDone());
+        this.addPointerDownListener(this.btnDone,    () => this.callbacks.onDone());
         this.addPointerDownListener(this.btnExit,    () => this.showExitModal());
         this.addPointerDownListener(this.btnUndo,    () => {
             if (!this.btnUndo.classList.contains('disabled')) {
@@ -395,7 +405,7 @@ export class UIManager {
         createIcons({
             icons: {
                 Settings, Layers, Eye, Activity, RotateCcw, FlipHorizontal,
-                Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check,
+                Undo, Redo, CircleQuestionMark, X, LogOut, Ruler, Plus, Check, Scissors,
             }
         });
     }
@@ -456,6 +466,7 @@ export class UIManager {
     private updateUI(): void {
         const selecting = this.mode === 'selection';
         const measuring = this.mode === 'measure';
+        const sectioning = this.mode === 'section';
         const active = this.sessionActive;
 
         this.quickContainer.classList.toggle('visible', active && this.mode === 'scene');
@@ -467,7 +478,7 @@ export class UIManager {
         this.btnInvert.classList.toggle('shown', selecting);
         this.btnClose.classList.toggle('shown', selecting);
         this.btnAddPoint.classList.toggle('shown', measuring);
-        this.btnDone.classList.toggle('shown', measuring);
+        this.btnDone.classList.toggle('shown', measuring || sectioning);
         this.btnShowAll.classList.toggle('shown', this.hiddenCount > 0);
         this.showAllLabel.textContent = `Show all (${String(this.hiddenCount)})`;
         this.btnShowAll.setAttribute(
@@ -476,7 +487,7 @@ export class UIManager {
         );
         this.toolbar.classList.toggle(
             'visible',
-            active && !this.moving && (selecting || measuring || this.hiddenCount > 0),
+            active && !this.moving && (selecting || measuring || sectioning || this.hiddenCount > 0),
         );
 
         // Debug button (dev only)

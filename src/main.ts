@@ -15,8 +15,10 @@ import { ModeManager } from './modes/modeManager.js';
 import { SceneMode } from './modes/sceneMode.js';
 import { SelectionMode } from './modes/selectionMode.js';
 import { MeasureMode } from './modes/measureMode.js';
+import { SectionMode } from './modes/sectionMode.js';
 import { ViewController } from './scene/viewController.js';
 import { MeasureTool } from './scene/measureTool.js';
+import { SectionPlane } from './scene/sectionPlane.js';
 import { FeatureSnapper } from './scene/featureSnapper.js';
 import type { ModelHit } from './scene/measureTool.js';
 import { metresPerUnit, modelMetresPerUnit } from './scene/modelSizes.js';
@@ -101,6 +103,8 @@ const tutorialEvents = new TutorialEventBus();
 let sceneMode: SceneMode;
 let selectionMode: SelectionMode;
 let measureMode: MeasureMode;
+let sectionMode: SectionMode;
+let sectionPlane: SectionPlane;
 let measureTool: MeasureTool;
 let view: ViewController;
 let explodeController: ExplodeController;
@@ -204,7 +208,8 @@ function init(): void {
                     navigator.vibrate?.(10);
                 }
             },
-            onMeasureDone: () => modeManager.setMode('scene'),
+            onSection: () => modeManager.setMode('section'),
+            onDone: () => modeManager.setMode('scene'),
             onExit: () => void renderer.xr.getSession()?.end(),
             onUndo: () => historyManager.undo(),
             onRedo: () => historyManager.redo(),
@@ -394,7 +399,32 @@ function init(): void {
         },
     });
 
-    modeManager = new ModeManager(sceneMode, selectionMode, measureMode, (mode) => {
+    sectionPlane = new SectionPlane(scene, renderer);
+    sectionMode = new SectionMode({
+        view,
+        onEnter: () => {
+            sectionPlane.start(allModels(), viewCamera());
+        },
+        onExit: () => {
+            sectionPlane.stop();
+        },
+        beginMove: () => {
+            sectionPlane.beginGesture();
+        },
+        // A drag across the full screen height moves the plane most of the models' size.
+        movePlane: (dy) => {
+            sectionPlane.push((-dy / window.innerHeight) * 0.8);
+        },
+        beginTurn: () => {
+            sectionPlane.beginGesture();
+        },
+        // Same tilt rate as the scene's (see ViewController).
+        turnPlane: (twist, tilt) => {
+            sectionPlane.turn(twist, tilt * (Math.PI / 2));
+        },
+    });
+
+    modeManager = new ModeManager(sceneMode, selectionMode, measureMode, sectionMode, (mode) => {
         uiManager.setMode(mode);
         if (mode === 'selection' && previewModel) {
             previewModel.visible = false;
@@ -803,16 +833,16 @@ function deleteModel(model: THREE.Object3D): void {
 // -----------------------------------------------------------------------------
 
 /**
- * Scene when nothing is selected, Selection otherwise. Measure survives an
- * empty selection (undoing a placement lands here too); only a selection
- * ends it.
+ * Scene when nothing is selected, Selection otherwise. Measure and Section
+ * survive an empty selection (undoing a placement lands here too); only a
+ * selection ends them.
  */
 function syncState(): void {
     const selecting = pickHelper.selectedMeshes.length > 0;
     if (!selecting) {
         hierarchySlider.hide();
         pickHelper.clearContextDimming();
-        if (modeManager.currentName === 'measure') return;
+        if (modeManager.currentName === 'measure' || modeManager.currentName === 'section') return;
     }
     modeManager.setMode(selecting ? 'selection' : 'scene');
 }
