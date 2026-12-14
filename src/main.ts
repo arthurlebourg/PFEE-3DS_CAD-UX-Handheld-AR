@@ -8,6 +8,7 @@ import { UIManager } from './ui/uiManager.js';
 import { PerfProbe } from './ui/perf.js';
 import { PickHelper } from './scene/picking.js';
 import { SceneRotator, realToScene } from './scene/sceneRotator.js';
+import { AnchorTracker } from './scene/anchorTracker.js';
 import { ShadowSystem } from './scene/shadowSystem.js';
 import type { ShadowSurfacePose } from './scene/shadowSystem.js';
 import { GestureRecognizer, HOLD_DELAY_MS } from './input/gestureRecognizer.js';
@@ -130,6 +131,13 @@ const placementDebug = new URLSearchParams(window.location.search).get('placemen
 let debugHitAxes: THREE.AxesHelper | null = null;
 /** Per placed model: a frame tracking its matrixWorld (holding its local box) and its origin axes. */
 const debugModelHelpers = new Map<THREE.Object3D, { frame: THREE.Group; axes: THREE.AxesHelper }>();
+
+/**
+ * Placed models follow WebXR anchors, so they stay on the table while the
+ * device refines its map. ?anchors=0 turns that off, to compare on device.
+ */
+const anchorsEnabled = new URLSearchParams(window.location.search).get('anchors') !== '0';
+const anchorTracker = new AnchorTracker();
 
 init();
 
@@ -452,7 +460,7 @@ function init(): void {
     } else {
         const arButtonOptions = {
             requiredFeatures: ['hit-test'],
-            optionalFeatures: ['dom-overlay'],
+            optionalFeatures: anchorsEnabled ? ['dom-overlay', 'anchors'] : ['dom-overlay'],
             domOverlay: { root: document.body },
         };
         const button = ARButton.createButton(renderer, arButtonOptions);
@@ -477,6 +485,7 @@ function init(): void {
             explodeGauge.hide();
             scaleIndicator.hide();
             measureTool.setVisible(false);
+            anchorTracker.clear();
             clearSelection();
             modeManager.setMode('scene');
         });
@@ -750,6 +759,7 @@ function placeModel(): void {
 
     // The invisible receiver lies on the exact real surface used for placement.
     shadowSystem.registerModel(model, shadowSurfacePose(model));
+    anchorModel(model);
 
     historyManager.push({
         description: 'Place model',
@@ -780,6 +790,7 @@ function findRootPlacedModel(object: THREE.Object3D): THREE.Object3D | null {
 function removeModel(model: THREE.Object3D): void {
     pickHelper.removeModel(model);
     shadowSystem.unregisterModel(model);
+    anchorTracker.release(model);
     scene.remove(model);
 
     const index = placedModels.indexOf(model);
@@ -798,6 +809,47 @@ function restoreModel(model: THREE.Object3D, index: number): void {
     placedModels.splice(Math.min(index, placedModels.length), 0, model);
     pickHelper.registerModel(model);
     shadowSystem.registerModel(model, shadowSurfacePose(model));
+    anchorModel(model);
+}
+
+/**
+ * Anchors a placed model on the real surface pose it stands on. Called
+ * whenever that pose is set on purpose (placed, restored, moved), not while
+ * a drag is still moving it.
+ */
+function anchorModel(model: THREE.Object3D): void {
+    if (!anchorsEnabled) return;
+    const { surfacePosition, surfaceRotation } = model.userData as PhysicalPose;
+    if (!surfacePosition || !surfaceRotation) return;
+    anchorTracker.request(model, surfacePosition, surfaceRotation);
+}
+
+/**
+ * Moves a placed model by an anchor correction: `delta` takes the real
+ * surface it stands on from its old pose to its new one. The surface pose is
+ * real, so it takes delta directly; the unit-scale scene pose sits behind
+ * the scene rotation T (real = T * scene), so it takes T^-1 * delta * T, and
+ * the model stays put relative to the table whatever the view rotation.
+ */
+function applyAnchorCorrection(model: THREE.Object3D, delta: THREE.Matrix4): void {
+    // A drag owns the pose; the model is re-anchored where it is dropped.
+    if (move?.model === model) return;
+
+    const pose = model.userData as PhysicalPose;
+    if (!pose.physicalPosition || !pose.physicalRotation || !pose.surfacePosition || !pose.surfaceRotation) return;
+
+    const deltaRotation = new THREE.Quaternion().setFromRotationMatrix(delta);
+    pose.surfacePosition.applyMatrix4(delta);
+    pose.surfaceRotation.premultiply(deltaRotation);
+
+    const { orientation, offset } = sceneRotator.getTransform();
+    const sceneToRealUnit = new THREE.Matrix4().compose(offset, orientation, new THREE.Vector3(1, 1, 1));
+    const sceneDelta = sceneToRealUnit.clone().invert().multiply(delta).multiply(sceneToRealUnit);
+    pose.physicalPosition.applyMatrix4(sceneDelta);
+    pose.physicalRotation.premultiply(new THREE.Quaternion().setFromRotationMatrix(sceneDelta)).normalize();
+
+    model.quaternion.copy(pose.physicalRotation);
+    syncModelPosition(model);
 }
 
 /** Deletes a placed model (dropped on the trash), as one undoable step. */
@@ -1123,14 +1175,17 @@ function endMove(x: number, y: number): void {
 
     if (endSurface.distanceTo(startSurface) < 0.001) return;
 
+    anchorModel(model);
     tutorialEvents.emit({ kind: 'model-moved' });
     historyManager.push({
         description: 'Move model',
         undo: () => {
             setModelPlacement(model, startPhysical, startSurface);
+            anchorModel(model);
         },
         redo: () => {
             setModelPlacement(model, endPhysical, endSurface);
+            anchorModel(model);
         },
     });
 }
@@ -1414,6 +1469,10 @@ function animate(_timestamp: DOMHighResTimeStamp, frame?: XRFrame): void {
 
         if (referenceSpace && spatialMappingOverlay) {
             spatialMappingOverlay.updateWebXR(hasSurface);
+        }
+
+        if (referenceSpace && anchorsEnabled) {
+            anchorTracker.update(frame, referenceSpace, applyAnchorCorrection);
         }
     }
     if (placementDebug) {
